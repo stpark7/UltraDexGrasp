@@ -1,0 +1,325 @@
+"""BODex + cuRobo pick-and-place 플래너 (bodex conda env 전용, Isaac 비의존).
+
+입력: executor가 준 씬 상태(물체 자세, T_world_base, 시작 관절, EE 포즈)
+출력: 20 Hz 관절 궤적 NPZ (arm 6 + hand 12, 스테이지 경계 포함)
+
+프레임 규약:
+- BODex 출력 = 구 UR5E+XHand URDF의 손 루트 링크('base') world pose (quat wxyz).
+- X = bodex_wrist_offset.json 의 상수 4×4: T_world_rhl = T_world_oldbase @ X
+  (rhl = SNU URDF의 right_hand_link = cuRobo ee_link).
+- cuRobo는 로봇 베이스 프레임에서 동작: T_base_* = inv(T_world_base) @ T_world_*.
+- 손 관절 순서는 전부 XHAND default(BODex) 순서 [thumb_bend, thumb_rota1, thumb_rota2,
+  index_bend, index1, index2, mid1, mid2, ring1, ring2, pinky1, pinky2] — NPZ에 이름 명시.
+
+스테이지: 0 approach(홈→pregrasp) / 1 close(pregrasp→grasp, 손 감김) / 2 squeeze /
+3 lift / 4 transport / 5 lower / 6 release / 7 retreat
+"""
+import json
+import os
+
+import numpy as np
+from scipy.spatial.transform import Rotation as Rot
+
+XHAND_RIGHT_DEFAULT_JOINT_ORDER = [
+    'right_hand_thumb_bend_joint', 'right_hand_thumb_rota_joint1', 'right_hand_thumb_rota_joint2',
+    'right_hand_index_bend_joint', 'right_hand_index_joint1', 'right_hand_index_joint2',
+    'right_hand_mid_joint1', 'right_hand_mid_joint2',
+    'right_hand_ring_joint1', 'right_hand_ring_joint2',
+    'right_hand_pinky_joint1', 'right_hand_pinky_joint2',
+]
+RB5_ARM_JOINT_ORDER = ['base', 'shoulder', 'elbow', 'wrist1', 'wrist2', 'wrist3']
+XHAND_HOME = np.array([20, 20, 20, 5, 20, 20, 20, 20, 20, 20, 20, 20]) * np.pi / 180
+
+
+def pq_to_mat(pq):
+    m = np.eye(4)
+    m[:3, 3] = pq[:3]
+    m[:3, :3] = Rot.from_quat(pq[3:7], scalar_first=True).as_matrix()
+    return m
+
+
+def mat_to_pq(m):
+    return np.concatenate([m[:3, 3], Rot.from_matrix(m[:3, :3]).as_quat(scalar_first=True)])
+
+
+class PickPlacePlanner:
+    """무거운 초기화(BODex solver, cuRobo)는 1회. plan()을 에피소드마다 호출."""
+
+    def __init__(self, config, repo_root='.'):
+        self.config = config
+        self.repo_root = repo_root
+        self.asset_path = os.path.join(repo_root, config['asset_path'])
+        pcfg = config['planner']
+
+        # --- BODex (반드시 cuRobo import 이전에 생성 + 1회 워밍업; rollout.py 검증 순서) ---
+        import sys
+        sys.path.insert(0, repo_root)
+        from util.bodex_util import GraspSynthesizer
+        self.grasp_synthesizer = GraspSynthesizer(hand=1, hand_type='xhand', dof=12,
+                                                  num_grasp=pcfg['num_grasp'])
+        # SAPIEN 순서 퍼뮤테이션 무력화 → 출력 손 q를 BODex(=XHAND default) 순서로 유지
+        self.grasp_synthesizer.bodex_2_sim_q_idx = list(range(12))
+        warm_obj = os.path.join(repo_root, config['objects']['root'], config['objects']['codes'][0])
+        self.grasp_synthesizer.synthesize_grasp(warm_obj, [0, 0, 0, 1, 0, 0, 0], 1.0)
+
+        # --- cuRobo ---
+        import torch
+        from curobo.types.base import TensorDeviceType
+        from curobo.types.robot import RobotConfig
+        from curobo.util_file import load_yaml
+        from curobo.wrap.reacher.ik_solver import IKSolver, IKSolverConfig
+        from curobo.wrap.reacher.motion_gen import MotionGen, MotionGenConfig
+        from curobo.wrap.model.robot_world import RobotWorld, RobotWorldConfig
+        self.torch = torch
+        self.RobotConfig = RobotConfig
+        self.load_yaml = load_yaml
+        self.tensor_args = TensorDeviceType('cuda:0')
+
+        self.robot_yml = os.path.join(self.asset_path, pcfg['curobo_robot_config'])
+        off = json.load(open(os.path.join(self.asset_path, pcfg['bodex_wrist_offset'])))
+        self.X_wrist = np.array(off['matrix']).reshape(4, 4)
+
+        hand_home_lock = dict(zip(XHAND_RIGHT_DEFAULT_JOINT_ORDER, XHAND_HOME.tolist()))
+
+        cfg = self._robot_cfg_dict(lock_joints=hand_home_lock)
+        ik_config = IKSolverConfig.load_from_robot_config(
+            RobotConfig.from_dict(cfg), None, tensor_args=self.tensor_args,
+            position_threshold=0.001, rotation_threshold=0.01, use_cuda_graph=False)
+        self.ik_solver = IKSolver(ik_config)
+
+        dummy_world = {'cuboid': {'table': {'dims': [3.0, 3.0, 0.2], 'pose': [0, 0, -0.1, 1, 0, 0, 0]}}}
+        cfg = self._robot_cfg_dict(lock_joints=hand_home_lock)
+        mg_config = MotionGenConfig.load_from_robot_config(
+            RobotConfig.from_dict(cfg), dummy_world, tensor_args=self.tensor_args,
+            interpolation_dt=0.05, collision_activation_distance=0.01, trajopt_tsteps=32,
+            self_collision_check=True, position_threshold=0.001, rotation_threshold=0.01,
+            collision_cache={'obb': 10, 'mesh': 10}, project_pose_to_goal_frame=False)
+        self.motion_gen = MotionGen(mg_config)
+        self.motion_gen.warmup()
+
+        cfg = self._robot_cfg_dict(lock_joints=None)  # 18-DoF 충돌 질의용
+        rw_config = RobotWorldConfig.load_from_config(
+            cfg, dummy_world, collision_activation_distance=0.005)
+        self.robot_world = RobotWorld(rw_config)
+        self.robot_world.clear_world_cache()
+        self.rw_hand_names = list(self.robot_world.kinematics.joint_names)[-12:]
+        self.hand_default_2_rw = [XHAND_RIGHT_DEFAULT_JOINT_ORDER.index(n) for n in self.rw_hand_names]
+
+    def _robot_cfg_dict(self, lock_joints=None):
+        cfg = self.load_yaml(self.robot_yml)['robot_cfg']
+        cfg['kinematics']['urdf_path'] = os.path.join(self.asset_path, cfg['kinematics']['urdf_path'])
+        cfg['kinematics']['asset_root_path'] = os.path.join(self.asset_path, cfg['kinematics']['asset_root_path'])
+        if lock_joints is not None:
+            cfg['kinematics']['lock_joints'] = dict(lock_joints)
+        return cfg
+
+    def _relock_motion_gen_hand(self, hand_q_default):
+        lock = dict(zip(XHAND_RIGHT_DEFAULT_JOINT_ORDER, np.asarray(hand_q_default, dtype=float).tolist()))
+        cfg = self._robot_cfg_dict(lock_joints=lock)
+        robot_cfg = self.RobotConfig.from_dict(cfg, self.motion_gen.tensor_args)
+        self.motion_gen.kinematics.update_kinematics_config(robot_cfg.kinematics.kinematics_config)
+
+    # ---------- 메인 ----------
+
+    def plan(self, scene):
+        """scene: dict with keys
+        object_dir, object_scale, object_pose_world (7 wxyz), T_world_base (4x4 list),
+        start_arm_q (6), ee_pose_world (7 wxyz), place_xy (2), table_height
+        returns dict {ok, reason?, npz_path?}  (npz는 scene['plan_path']에 저장)
+        """
+        torch = self.torch
+        from curobo.types.math import Pose
+        from curobo.types.state import JointState
+        from curobo.wrap.reacher.motion_gen import MotionGenPlanConfig
+        from curobo.geom.types import WorldConfig
+
+        pcfg = self.config['planner']
+        T_wb = np.array(scene['T_world_base']).reshape(4, 4)
+        T_bw = np.linalg.inv(T_wb)
+        table_h = scene['table_height']
+        obj_pose_w = np.array(scene['object_pose_world'], dtype=float)
+        start_arm_q = np.array(scene['start_arm_q'], dtype=float)
+
+        def world_pq_to_base(pq):
+            return mat_to_pq(T_bw @ pq_to_mat(pq))
+
+        # 월드 모델(베이스 프레임)
+        table_world = np.array([0.55, 0.0, table_h - 0.1, 1, 0, 0, 0], dtype=float)
+        table_base = world_pq_to_base(table_world)
+        mesh_path = os.path.join(scene['object_dir'], 'mesh', 'simplified.obj')
+        obj_base = world_pq_to_base(obj_pose_w)
+        world_with_obj = {
+            'mesh': {'object': {'pose': obj_base.tolist(), 'file_path': mesh_path,
+                                'scale': [scene['object_scale']] * 3}},
+            'cuboid': {'table': {'dims': [3.0, 3.0, 0.2], 'pose': table_base.tolist()}},
+        }
+        world_table_only = {'cuboid': {'table': {'dims': [3.0, 3.0, 0.2], 'pose': table_base.tolist()}}}
+
+        # --- 1) BODex 파지 합성 (world frame, old-base 규약) ---
+        data_all = self.grasp_synthesizer.synthesize_grasp(
+            scene['object_dir'], obj_pose_w.tolist(), scene['object_scale'])
+        if len(data_all) == 0:
+            return {'ok': False, 'reason': 'bodex_empty'}
+
+        # pregrasp 보정 (old-base 프레임, rollout.py hand==1 로직 그대로)
+        d_hand = -np.array(pcfg['approach_dir_hand_frame'], dtype=float)
+        d_hand = d_hand / np.linalg.norm(d_hand)
+        grasp_dir = Rot.from_quat(data_all[:, 0, 1, 3:7], scalar_first=True).as_matrix() @ d_hand
+        data_all[:, 0, 0, :3] = data_all[:, 0, 1, :3] - pcfg['pregrasp_distance'] * grasp_dir
+        data_all[:, 0, 0, 3:7] = data_all[:, 0, 1, 3:7]
+
+        # --- 2) old-base world → rhl base-frame 포즈 변환 ---
+        N = data_all.shape[0]
+        key_pose_base = np.zeros((N, 3, 7), dtype=float)  # 키프레임 0/1/2 × (pos, quat wxyz)
+        for k in range(3):
+            for i in range(N):
+                key_pose_base[i, k] = mat_to_pq(T_bw @ pq_to_mat(data_all[i, 0, k, :7]) @ self.X_wrist)
+
+        # --- 3) 필터: pregrasp IK → pregrasp 충돌 → grasp IK ---
+        self.robot_world.clear_world_cache()
+        self.robot_world.update_world(WorldConfig.from_dict(world_with_obj))
+
+        goal = Pose.from_batch_list(key_pose_base[:, 0].tolist(), self.tensor_args)
+        res = self.ik_solver.solve_batch(goal)
+        keep = res.success.squeeze(-1).cpu().numpy()
+        if keep.sum() == 0:
+            return {'ok': False, 'reason': 'pregrasp_ik_empty'}
+        q_arm_pregrasp = res.solution[res.success].reshape(-1, 6)
+        data_all, key_pose_base = data_all[keep], key_pose_base[keep]
+
+        hand_grasp_q = data_all[:, 0, 1, 7:]  # XHAND default 순서
+        q_hand_rw = hand_grasp_q[:, self.hand_default_2_rw]
+        q18 = torch.cat([q_arm_pregrasp, torch.from_numpy(q_hand_rw).float().cuda()], dim=-1)
+        d_world, d_self = self.robot_world.get_world_self_collision_distance_from_joints(q18)
+        keep = (d_world <= 0).cpu().numpy()
+        if keep.sum() == 0:
+            return {'ok': False, 'reason': 'pregrasp_collision_empty'}
+        data_all, key_pose_base = data_all[keep], key_pose_base[keep]
+
+        goal = Pose.from_batch_list(key_pose_base[:, 1].tolist(), self.tensor_args)
+        res = self.ik_solver.solve_batch(goal)
+        keep = res.success.squeeze(-1).cpu().numpy()
+        if keep.sum() == 0:
+            return {'ok': False, 'reason': 'grasp_ik_empty'}
+        data_all, key_pose_base = data_all[keep], key_pose_base[keep]
+
+        # --- 4) 랭킹 (현재 EE와의 포즈 거리; world frame) ---
+        ee_w = np.array(scene['ee_pose_world'], dtype=float)
+        grasp_rhl_w = np.zeros((len(data_all), 7))
+        for i in range(len(data_all)):
+            grasp_rhl_w[i] = mat_to_pq(pq_to_mat(data_all[i, 0, 1, :7]) @ self.X_wrist)
+        pos_d = np.linalg.norm(grasp_rhl_w[:, :3] - ee_w[:3], axis=-1)
+        rot_d = np.abs((Rot.from_quat(ee_w[3:], scalar_first=True).inv()
+                        * Rot.from_quat(grasp_rhl_w[:, 3:], scalar_first=True)).magnitude())
+        order = np.argsort(pos_d + rot_d)
+
+        # --- 5) 후보 순회하며 스테이지 계획 ---
+        last_reason = 'no_candidate'
+        for cand_rank, ci in enumerate(order[:pcfg['max_candidates_try']]):
+            traj = self._plan_stages(int(ci), data_all, key_pose_base, start_arm_q,
+                                     obj_pose_w, scene, world_with_obj, world_table_only,
+                                     Pose, JointState, MotionGenPlanConfig, WorldConfig)
+            if traj.get('ok'):
+                traj['grasp_rank'] = cand_rank
+                np.savez(scene['plan_path'],
+                         arm_q=traj['arm_q'], hand_q=traj['hand_q'], stage_ids=traj['stage_ids'],
+                         arm_joint_names=np.array(RB5_ARM_JOINT_ORDER),
+                         hand_joint_names=np.array(XHAND_RIGHT_DEFAULT_JOINT_ORDER))
+                return {'ok': True, 'plan_path': scene['plan_path'],
+                        'grasp_rank': cand_rank, 'num_candidates': len(data_all),
+                        'stage_lengths': traj['stage_lengths']}
+            last_reason = traj.get('reason', 'unknown')
+        return {'ok': False, 'reason': f'all_candidates_failed:{last_reason}',
+                'num_candidates': len(data_all)}
+
+    def _plan_stages(self, ci, data_all, key_pose_base, start_arm_q, obj_pose_w, scene,
+                     world_with_obj, world_table_only, Pose, JointState, MotionGenPlanConfig, WorldConfig):
+        torch = self.torch
+        pcfg = self.config['planner']
+        T_wb = np.array(scene['T_world_base']).reshape(4, 4)
+        T_bw = np.linalg.inv(T_wb)
+
+        key_qposes = data_all[ci, 0, :, 7:].copy()  # (3,12) XHAND default
+        # rollout.py:185-190 손 키프레임 마사지
+        more_open = np.where(np.abs(XHAND_HOME) < np.abs(key_qposes[1]), XHAND_HOME, key_qposes[1])
+        key_qposes[1] = key_qposes[0]                      # grasp := BODex frame-0 qpos
+        key_qposes[0] = key_qposes[1] - (key_qposes[1] - more_open) * 2 / 3  # pregrasp := 2/3-open
+        pregrasp_pose, grasp_pose = key_pose_base[ci, 0], key_pose_base[ci, 1]
+
+        def base_translate(pq, dxyz_world):
+            m = pq_to_mat(pq)
+            m_w = T_wb @ m
+            m_w[:3, 3] += np.asarray(dxyz_world)
+            return mat_to_pq(T_bw @ m_w)
+
+        lift_pose = base_translate(grasp_pose, [0, 0, pcfg['lift_height']])
+        dxy = np.array([scene['place_xy'][0] - obj_pose_w[0], scene['place_xy'][1] - obj_pose_w[1], 0.0])
+        transport_pose = base_translate(lift_pose, dxy)
+        lower_pose = base_translate(transport_pose, [0, 0, -(pcfg['lift_height'] - pcfg['place_hover'])])
+        retreat_pose = base_translate(lower_pose, [0, 0, pcfg['retreat_height']])
+
+        plan_cfg = MotionGenPlanConfig(max_attempts=120, timeout=30.0, enable_graph_attempt=10, ik_fail_return=5)
+
+        def plan_arm(start_q, goal_pq, hand_lock_q, world_dict):
+            self._relock_motion_gen_hand(hand_lock_q)
+            self.motion_gen.reset(reset_seed=False)
+            self.motion_gen.clear_world_cache()
+            self.motion_gen.update_world(WorldConfig.from_dict(world_dict))
+            start = JointState.from_position(torch.from_numpy(np.asarray(start_q, dtype=np.float32)).unsqueeze(0).cuda())
+            res = self.motion_gen.plan_single(start, Pose.from_list(np.asarray(goal_pq, dtype=float).tolist()), plan_cfg)
+            if not bool(res.success):
+                return None
+            q = res.get_interpolated_plan().position.cpu().numpy()  # (T,6) @ 20 Hz
+            return q[1:] if len(q) > 1 else q
+
+        stages = []  # (stage_id, arm (T,6), hand_target (12), hand_start (12))
+        hand_home = XHAND_HOME.copy()
+
+        arm0 = plan_arm(start_arm_q, pregrasp_pose, key_qposes[0], world_with_obj)
+        if arm0 is None:
+            return {'ok': False, 'reason': 'plan_s0_approach'}
+        stages.append((0, arm0, hand_home, key_qposes[0]))
+
+        arm1 = plan_arm(arm0[-1], grasp_pose, key_qposes[0], world_table_only)
+        if arm1 is None:
+            return {'ok': False, 'reason': 'plan_s1_close'}
+        stages.append((1, arm1, key_qposes[0], key_qposes[1]))
+
+        n2 = 12
+        stages.append((2, np.tile(arm1[-1], (n2, 1)), key_qposes[1], key_qposes[2]))
+
+        arm3 = plan_arm(arm1[-1], lift_pose, key_qposes[2], world_table_only)
+        if arm3 is None:
+            return {'ok': False, 'reason': 'plan_s3_lift'}
+        stages.append((3, arm3, key_qposes[2], key_qposes[2]))
+
+        arm4 = plan_arm(arm3[-1], transport_pose, key_qposes[2], world_table_only)
+        if arm4 is None:
+            return {'ok': False, 'reason': 'plan_s4_transport'}
+        stages.append((4, arm4, key_qposes[2], key_qposes[2]))
+
+        arm5 = plan_arm(arm4[-1], lower_pose, key_qposes[2], world_table_only)
+        if arm5 is None:
+            return {'ok': False, 'reason': 'plan_s5_lower'}
+        stages.append((5, arm5, key_qposes[2], key_qposes[2]))
+
+        n6 = 15
+        stages.append((6, np.tile(arm5[-1], (n6, 1)), key_qposes[2], key_qposes[0]))
+
+        arm7 = plan_arm(arm5[-1], retreat_pose, key_qposes[0], world_table_only)
+        if arm7 is None:
+            return {'ok': False, 'reason': 'plan_s7_retreat'}
+        stages.append((7, arm7, key_qposes[0], key_qposes[0]))
+
+        arm_q, hand_q, stage_ids, stage_lengths = [], [], [], {}
+        for sid, arm, h_start, h_end in stages:
+            T = len(arm)
+            arm_q.append(arm)
+            hand_q.append(np.linspace(h_start, h_end, T + 1)[1:])
+            stage_ids.append(np.full(T, sid, dtype=np.int64))
+            stage_lengths[sid] = T
+        return {'ok': True,
+                'arm_q': np.concatenate(arm_q).astype(np.float32),
+                'hand_q': np.concatenate(hand_q).astype(np.float32),
+                'stage_ids': np.concatenate(stage_ids),
+                'stage_lengths': stage_lengths}

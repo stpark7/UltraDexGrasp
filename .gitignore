@@ -8,6 +8,8 @@ build/
 data/
 dist/
 third_party/
+docs/
+asset/
 
 *.so
 *.mp4

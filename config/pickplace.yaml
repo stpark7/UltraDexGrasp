@@ -1,0 +1,60 @@
+# Isaac 6.0.1 RB5+XHand pick-and-place 파이프라인 설정.
+# executor(isaac601 env)와 planner(bodex env), driver가 모두 이 파일을 읽는다.
+
+asset_path: 'asset'
+
+sim:
+  scene_usd: 'robot_usd/rb_xhand_dual_scene/rb_xhand_dual_watertight_scene.usda'
+  left_articulation_prim: '/World/left_arm/geom/root_joint'
+  right_articulation_prim: '/World/right_arm/geom/root_joint'
+  left_base_prim: '/World/left_arm/geom/base'      # URDF pedestal(base) 링크 대응
+  right_base_prim: '/World/right_arm/geom/base'
+  right_ee_prim: '/World/right_arm/geom/right_hand_link'
+  left_robot_root_prim: '/World/left_arm'
+  right_robot_root_prim: '/World/right_arm'
+  head_camera_prim: '/World/head_camera'
+  table_height: 0.845            # env 콜라이더 상판 z (USD 실측; bring-up 게이트에서 재검증)
+  disable_robot_gravity: true
+  disable_self_collision: true   # v3 에셋 index 콜라이더 결함 → sim self-collision off (cuRobo가 담당)
+  hand_stiffness_scale: 4.0      # Milestone A 실측: 저작 손 게인 부족 → ×4
+
+planner:
+  curobo_robot_config: 'curobo_rb5/rb5_xhand_right.yml'   # asset_path 기준 상대경로
+  bodex_wrist_offset: 'curobo_rb5/bodex_wrist_offset.json'
+  num_grasp: 100
+  max_candidates_try: 5
+  pregrasp_distance: 0.1
+  # 손 프레임(구 BODex base 프레임) 접근 방향 — rollout.py hand==1 값
+  approach_dir_hand_frame: [-0.25, 0.25, 1.0]
+  lift_height: 0.15
+  place_hover: 0.02              # place 시 물체 바닥이 테이블 위에 뜨는 높이
+  retreat_height: 0.12
+
+pickplace:
+  # 오른팔 베이스(월드 원점, -90° yaw) 기준 도달 가능 영역 (bring-up 렌더로 튜닝)
+  pick_workspace: {x: [0.1, 0.4], y: [-0.62, -0.45]}
+  place_xy: [0.52, -0.38]
+  place_tol_xy: 0.10
+  lift_success_thresh: 0.08
+
+objects:
+  root: 'asset/object_mesh/BODex/DGN_2k/processed_data'
+  # 카테고리 다양성을 고려해 고른 10개 (driver가 tabletop_pose/scale 메타로 자세·스케일 확정)
+  codes:
+    - core_bottle_1071fa4cddb2da2fc8724d5673a063a6
+    - core_can_10c9a321485711a88051229d056d81db
+    - core_mug_128ecbc10df5b05d96eaf1340564a4de
+    - core_bowl_12ddb18397a816c8948bef6886fb4ac
+    - core_jar_3dec5904337999561710801cae5dc529
+    - sem_CerealBox_12a565f8aecaafcbce41b639931f9ca1
+    - ddg_ycb_004_sugar_box
+    - sem_Book_20dec770602a8ac2331999dc8823fe0d
+    - ddg_ycb_010_potted_meat_can
+    - ddg_ycb_003_cracker_box
+  scale_preferred: 0.08
+
+run:
+  out_dir: 'outputs/pickplace'
+  episodes_per_object: 3         # 성공 1개 나오면 다음 오브젝트로
+  successes_per_object: 1
+  video_fps: 20

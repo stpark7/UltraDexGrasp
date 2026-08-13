@@ -1,0 +1,116 @@
+"""Isaac 6.0.1 씬 브링업 게이트 (sibling M1/M2 게이트 축약판).
+
+실행: conda run -n isaac601 python -m isaacexec.bringup_check   (repo root에서)
+판정: 마지막 'BRINGUP RESULT: ...' 라인으로만 판단 (kit이 exit code를 삼킨다).
+
+게이트:
+  G1 씬 로드 + articulation 바인딩 + dof 이름 18개 캐노니컬 매핑
+  G2 베이스 4×4: 오른팔 base ≈ RotZ(-90°)@원점, 왼팔 base ≈ (1.1,0,0)
+  G3 홈 수렴: warm_up 후 |q-home| < 0.02 rad (양팔 전 관절)
+  G4 물체 저작+정착: DGN 오브젝트 settle, 최종 z가 테이블 위(0.845 근방)
+  G5 EE prim 포즈 읽기 + 카메라 프레임 캡처(PNG 저장)
+"""
+import json
+import os
+import sys
+
+from isaacexec.sim_app import launch_app
+launch_app()
+
+import numpy as np
+import yaml
+from scipy.spatial.transform import Rotation as R
+
+from isaacexec.pickplace_env import PickPlaceEnv
+
+RESULTS = []
+
+
+def gate(name, ok, detail=''):
+    RESULTS.append((name, bool(ok)))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail}")
+
+
+def main():
+    config = yaml.safe_load(open('config/pickplace.yaml'))
+    out_dir = 'outputs/bringup'
+    os.makedirs(out_dir, exist_ok=True)
+
+    env = PickPlaceEnv(config)
+
+    # G1
+    names_r = list(env.robot_right.dof_names)
+    gate('G1_dof', len(names_r) == 18 and len(env.RIGHT_CANONICAL_FROM_PHYSX) == 18,
+         f'right dof_names={names_r}')
+
+    # G2
+    T_r = env.robot_right_transformation
+    T_l = env.robot_left_transformation
+    expect_rot = R.from_euler('z', -90, degrees=True).as_matrix()
+    rot_err_r = np.abs(T_r[:3, :3] - expect_rot).max()
+    pos_r = T_r[:3, 3]
+    pos_l = T_l[:3, 3]
+    print('T_world_rightbase=\n', np.round(T_r, 5))
+    print('T_world_leftbase=\n', np.round(T_l, 5))
+    gate('G2_base', rot_err_r < 1e-3 and np.linalg.norm(pos_r) < 1e-3 and abs(pos_l[0] - 1.1) < 1e-3,
+         f'rot_err_r={rot_err_r:.2e} pos_r={np.round(pos_r,4)} pos_l={np.round(pos_l,4)}')
+
+    # G3 (물체 없이 홈 수렴)
+    env.reset_to_home(settle_object=False)
+    ql, qr = env.get_qpos()
+    err_l = np.abs(ql - env.init_qpos[0]).max()
+    err_r = np.abs(qr - env.init_qpos[1]).max()
+    gate('G3_home', err_l < 0.02 and err_r < 0.02, f'err_l={err_l:.4f} err_r={err_r:.4f} rad')
+
+    # G4 물체 정착
+    obj_root = config['objects']['root']
+    code = config['objects']['codes'][0]
+    scale = config['objects']['scale_preferred']
+    obj_dir = os.path.join(obj_root, code)
+    poses = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_pose.json')))
+    stable = poses[0]
+    pick_x = 0.25
+    pick_y = -0.55
+    pos = [pick_x, pick_y, config['sim']['table_height'] + stable[2] * scale + 0.005]
+    quat = stable[3:]
+    env.spawn_object(os.path.join(obj_dir, 'mesh', 'simplified.obj'), scale, pos, quat)
+    info = env.reset_to_home(settle_object=True)
+    obj_pose = env.get_object_pose()
+    on_table = config['sim']['table_height'] - 0.01 < obj_pose[2] < config['sim']['table_height'] + 0.3
+    near_xy = np.linalg.norm(obj_pose[:2] - np.array([pick_x, pick_y])) < 0.1
+    gate('G4_object', info['settled'] and on_table and near_xy,
+         f"settled={info['settled']} steps={info['steps']} pose={np.round(obj_pose,4)}")
+
+    # G5 EE + 카메라
+    ee = env.get_ee_pose()
+    print('home_ee_pose_world=', np.round(ee, 5).tolist())
+    for _ in range(10):
+        env.world.render()
+    rgb = env.get_rgb()
+    try:
+        import imageio.v2 as imageio
+        imageio.imwrite(os.path.join(out_dir, 'bringup_rgb.png'), rgb)
+        saved = True
+    except Exception as e:  # imageio 없으면 npy로라도 남긴다
+        np.save(os.path.join(out_dir, 'bringup_rgb.npy'), rgb)
+        saved = True
+        print('imageio unavailable:', e)
+    gate('G5_ee_cam', np.isfinite(ee).all() and rgb.shape == (480, 640, 3) and saved,
+         f'ee={np.round(ee,4)} rgb={rgb.shape}')
+
+    # 플래너 핸드오프에 필요한 값 덤프
+    state = {
+        'T_world_rightbase': T_r.tolist(),
+        'home_ee_pose_world': ee.tolist(),
+        'object_pose_settled': obj_pose.tolist(),
+        'right_dof_names_physx': names_r,
+    }
+    with open(os.path.join(out_dir, 'bringup_state.json'), 'w') as f:
+        json.dump(state, f, indent=1)
+
+    all_pass = all(ok for _, ok in RESULTS)
+    print(f"BRINGUP RESULT: {'ALL PASS' if all_pass else 'FAIL ' + ','.join(n for n, ok in RESULTS if not ok)}")
+
+
+if __name__ == '__main__':
+    main()
