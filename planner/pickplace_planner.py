@@ -31,6 +31,17 @@ RB5_ARM_JOINT_ORDER = ['base', 'shoulder', 'elbow', 'wrist1', 'wrist2', 'wrist3'
 XHAND_HOME = np.array([20, 20, 20, 5, 20, 20, 20, 20, 20, 20, 20, 20]) * np.pi / 180
 
 
+def _shim_warp_torch():
+    """warp 1.15에는 wp.torch 서브모듈이 없다. bodex/curobo의 world_mesh.py가
+    wp.torch.device_from_torch를 호출하므로(각 1곳) 동등 API로 심을 심는다."""
+    import types
+    import warp as wp
+    try:
+        wp.torch  # noqa: B018
+    except AttributeError:
+        wp.torch = types.SimpleNamespace(device_from_torch=wp.device_from_torch)
+
+
 def pq_to_mat(pq):
     m = np.eye(4)
     m[:3, 3] = pq[:3]
@@ -47,11 +58,13 @@ class PickPlacePlanner:
 
     def __init__(self, config, repo_root='.'):
         self.config = config
-        self.repo_root = repo_root
+        # BODex는 상대경로를 자기 content/assets 기준으로 해석한다 → 전부 절대경로화
+        self.repo_root = repo_root = os.path.abspath(repo_root)
         self.asset_path = os.path.join(repo_root, config['asset_path'])
         pcfg = config['planner']
 
         # --- BODex (반드시 cuRobo import 이전에 생성 + 1회 워밍업; rollout.py 검증 순서) ---
+        _shim_warp_torch()  # bodex/curobo world_mesh가 구 API wp.torch.device_from_torch 사용
         import sys
         sys.path.insert(0, repo_root)
         from util.bodex_util import GraspSynthesizer
@@ -261,10 +274,11 @@ class PickPlacePlanner:
         plan_cfg = MotionGenPlanConfig(max_attempts=120, timeout=30.0, enable_graph_attempt=10, ik_fail_return=5)
 
         def plan_arm(start_q, goal_pq, hand_lock_q, world_dict):
-            self._relock_motion_gen_hand(hand_lock_q)
+            # rollout.py stage-0 순서: reset → clear_world_cache → update_world → 손 재잠금
             self.motion_gen.reset(reset_seed=False)
             self.motion_gen.clear_world_cache()
             self.motion_gen.update_world(WorldConfig.from_dict(world_dict))
+            self._relock_motion_gen_hand(hand_lock_q)
             start = JointState.from_position(torch.from_numpy(np.asarray(start_q, dtype=np.float32)).unsqueeze(0).cuda())
             res = self.motion_gen.plan_single(start, Pose.from_list(np.asarray(goal_pq, dtype=float).tolist()), plan_cfg)
             if not bool(res.success):

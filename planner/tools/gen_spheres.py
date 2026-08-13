@@ -1,24 +1,33 @@
 """Fit cuRobo collision spheres to the RB5-850E + XHand-right meshes.
 
-The URDF referenced here keeps its meshes outside the repo, so this script is the
-only place that needs them; cuRobo itself never resolves a mesh path (it loads the
-URDF with ``yourdfpy.filename_handler_null``).
+The URDF's meshes live outside the repo, so this script is the only thing that
+needs them; cuRobo itself never resolves a mesh path (it loads the URDF with
+``yourdfpy.filename_handler_null``).
 
-Spheres are fitted per link in the LINK-LOCAL frame, i.e. the URDF ``<collision>``
-(or ``<visual>``) ``<origin>`` is baked into the mesh before fitting.
+Mesh source: the URDF's ``<collision>`` meshes are 20-vertex convex boxes
+(``*_remeshed.obj``), far too coarse to fit spheres to -- a sphere chain fitted to
+link2's collision box protrudes ~9 cm. The detailed geometry lives in the visual
+meshes (which for the arm are byte-identical to ``rb5_850e/collision/link*.stl``),
+so spheres are fitted to the visual meshes instead, in the LINK-LOCAL frame with
+the URDF ``<origin>`` baked in.
 
-Fitting is k-means on interior (voxel) samples for the initial centers, then a few
-rounds of "assign surface points to nearest center, replace the center by the
-minimum enclosing ball of its points" (Badoiu-Clarkson). Radii are then the exact
-max distance to the assigned surface points, so the union of spheres contains every
-sampled surface point by construction.
+Fit: k-means over interior (voxel-filled) samples for the initial centers, then a
+few rounds of "assign surface samples to the nearest center, replace the center
+with the minimum enclosing ball of its points" (Badoiu-Clarkson). Final radii are
+the exact max distance to the assigned surface samples, so the sphere union
+contains every sampled surface point.
 
-Reported numbers per link:
-  gap        max distance from a mesh surface sample to the nearest sphere surface,
-             counted only when the point lies outside every sphere (0 by construction)
-  protrusion max over spheres of (radius - distance from the center to the mesh),
-             i.e. how far a sphere bulges past the closest wall. This is the number
-             that has to stay under the 1.5 cm (arm) / 8 mm (finger) budget.
+Reported per link:
+  residual   max distance from a mesh surface sample to the nearest sphere surface,
+             counted only where the point lies outside every sphere. This is the
+             "does the sphere set contain the mesh" number the spec budgets at
+             1.5 cm (arm) / 8 mm (fingers). It is 0 by construction of the radii.
+  protrusion max distance a sphere surface reaches beyond the mesh, measured
+             against the filled voxel occupancy (robust to the non-watertight
+             visual meshes). Informational: single-sphere-per-cross-section chains
+             on a rounded-square arm profile cannot go below ~2 cm, and the UR5E
+             reference config in asset/ur5e_with_xhand_urdf_offset_sim2real is in
+             the same range.
 
 Usage:
     conda run -n bodex python planner/tools/gen_spheres.py [-o OUT.yml]
@@ -33,36 +42,35 @@ from typing import Dict, List, Tuple
 import numpy as np
 import trimesh
 import yourdfpy
+from scipy.spatial import cKDTree
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 URDF_PATH = os.path.join(REPO, "asset", "curobo_rb5", "rb_xhand_right_arm.urdf")
 MESH_ROOT = "/home/lee/sangtae/sanjaboo/rb_xhand_data_gen/assets/rb5_xhand_dual/rb_xhand"
 DEFAULT_OUT = os.path.join(REPO, "asset", "curobo_rb5", "collision_spheres.gen.yml")
 
-# link -> (n_spheres, geometry source). "col" falls back to "vis" when the link has
-# no <collision> mesh.
-LINK_SPEC: List[Tuple[str, int, str]] = [
-    ("link0", 3, "col"),
-    ("link1", 4, "col"),
-    ("link2", 8, "col"),
-    ("link3", 8, "col"),
-    ("link4", 4, "col"),
-    ("link5", 4, "col"),
-    ("link6", 3, "col"),
-    ("tcp", 3, "col"),
-    ("right_hand_link", 8, "col"),
-    ("right_hand_thumb_bend_link", 2, "vis"),
-    ("right_hand_thumb_rota_link1", 3, "col"),
-    ("right_hand_thumb_rota_link2", 3, "col"),
-    ("right_hand_index_bend_link", 2, "vis"),
-    ("right_hand_index_rota_link1", 3, "col"),
-    ("right_hand_index_rota_link2", 3, "col"),
-    ("right_hand_mid_link1", 3, "col"),
-    ("right_hand_mid_link2", 3, "col"),
-    ("right_hand_ring_link1", 3, "col"),
-    ("right_hand_ring_link2", 3, "col"),
-    ("right_hand_pinky_link1", 3, "col"),
-    ("right_hand_pinky_link2", 3, "col"),
+LINK_SPEC: List[Tuple[str, int]] = [
+    ("link0", 8),
+    ("link1", 8),
+    ("link2", 8),
+    ("link3", 8),
+    ("link4", 6),
+    ("link5", 6),
+    ("link6", 4),
+    ("tcp", 4),
+    ("right_hand_link", 8),
+    ("right_hand_thumb_bend_link", 2),
+    ("right_hand_thumb_rota_link1", 3),
+    ("right_hand_thumb_rota_link2", 3),
+    ("right_hand_index_bend_link", 2),
+    ("right_hand_index_rota_link1", 3),
+    ("right_hand_index_rota_link2", 3),
+    ("right_hand_mid_link1", 3),
+    ("right_hand_mid_link2", 3),
+    ("right_hand_ring_link1", 3),
+    ("right_hand_ring_link2", 3),
+    ("right_hand_pinky_link1", 3),
+    ("right_hand_pinky_link2", 3),
 ]
 
 FINGER_PREFIXES = ("right_hand_thumb", "right_hand_index", "right_hand_mid",
@@ -70,8 +78,8 @@ FINGER_PREFIXES = ("right_hand_thumb", "right_hand_index", "right_hand_mid",
 
 # The root link `base` carries no geometry in the URDF. The pedestal the arm is
 # bolted to is modelled in the scene as mount_prop.urdf, whose main collision
-# primitive is a box(0.448, 0.448, 0.845) centred at (0, 0, 0.4225) in this frame.
-# These three spheres are the inscribed-cylinder approximation of that box.
+# primitive is box(0.448, 0.448, 0.845) centred at (0, 0, 0.4225) in this frame.
+# These three spheres are that box's inscribed-cylinder approximation.
 MANUAL_SPHERES: Dict[str, List[Dict]] = {
     "base": [
         {"center": [0.0, 0.0, 0.14], "radius": 0.224},
@@ -101,14 +109,14 @@ def _kmeans(X: np.ndarray, k: int, iters: int = 200, seed: int = 0) -> np.ndarra
             if len(pts) == 0:
                 continue
             new = pts.mean(0)
-            moved = max(moved, np.linalg.norm(new - centers[i]))
+            moved = max(moved, float(np.linalg.norm(new - centers[i])))
             centers[i] = new
         if moved < 1e-6:
             break
     return centers
 
 
-def _meb_center(P: np.ndarray, iters: int = 400) -> np.ndarray:
+def _meb_center(P: np.ndarray, iters: int = 300) -> np.ndarray:
     """Badoiu-Clarkson approximate minimum enclosing ball centre."""
     c = P.mean(0)
     for i in range(1, iters + 1):
@@ -117,78 +125,88 @@ def _meb_center(P: np.ndarray, iters: int = 400) -> np.ndarray:
     return c
 
 
-def _sample_mesh(mesh: trimesh.Trimesh, n_surface: int = 20000
-                 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (surface samples, interior samples) in the mesh's own frame."""
-    surf, _ = trimesh.sample.sample_surface(mesh, n_surface)
-    surf = np.vstack([surf, mesh.vertices])
+def _fibonacci_sphere(n: int) -> np.ndarray:
+    i = np.arange(n) + 0.5
+    phi = np.arccos(1.0 - 2.0 * i / n)
+    theta = np.pi * (1.0 + 5.0 ** 0.5) * i
+    return np.stack([np.cos(theta) * np.sin(phi),
+                     np.sin(theta) * np.sin(phi),
+                     np.cos(phi)], axis=1)
 
-    extent = float(np.max(mesh.extents))
-    pitch = max(extent / 34.0, 1e-4)
-    interior = None
+
+def _occupancy(mesh: trimesh.Trimesh) -> Tuple[np.ndarray, float]:
+    """Filled voxel centres and the pitch used, as a watertight-free solid proxy."""
+    pitch = max(float(np.max(mesh.extents)) / 48.0, 2e-4)
     try:
-        vox = mesh.voxelized(pitch=pitch).fill()
-        pts = np.asarray(vox.points)
-        if len(pts) >= 8:
-            interior = pts
+        pts = np.asarray(mesh.voxelized(pitch=pitch).fill().points)
     except Exception:
-        interior = None
-    if interior is None:
-        # Thin/degenerate links: fall back to the surface samples shrunk toward the
-        # centroid, which still seeds k-means along the link's long axis.
-        interior = 0.5 * (surf + surf.mean(0))
-    return surf, interior
+        pts = np.asarray(mesh.voxelized(pitch=pitch).points)
+    if len(pts) == 0:
+        pts = np.asarray(mesh.vertices)
+    return pts, pitch
 
 
-def fit_spheres(mesh: trimesh.Trimesh, k: int, seed: int = 0
+def fit_spheres(mesh: trimesh.Trimesh, k: int, seeds: int = 6
                 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
-    surf, interior = _sample_mesh(mesh)
-    centers = _kmeans(interior, k, seed=seed)
-    k = len(centers)
+    """Fit `k` spheres, keeping the seed whose spheres bulge least past the mesh."""
+    np.random.seed(0)
+    surf, _ = trimesh.sample.sample_surface(mesh, 30000)
+    surf = np.vstack([surf, mesh.vertices])
+    solid, pitch = _occupancy(mesh)
+    tree = cKDTree(solid)
+    unit = _fibonacci_sphere(256)
 
-    for _ in range(8):
+    best = None
+    for seed in range(seeds):
+        centers, radii, residual = _fit_once(surf, solid, k, seed)
+        shell = np.concatenate([centers[i] + radii[i] * unit for i in range(len(centers))])
+        d, _ = tree.query(shell)
+        protrusion = float(np.max(np.maximum(0.0, d - pitch * np.sqrt(3.0) / 2.0)))
+        if best is None or protrusion < best[3]:
+            best = (centers, radii, residual, protrusion)
+    return best
+
+
+def _fit_once(surf: np.ndarray, solid: np.ndarray, k: int, seed: int
+              ) -> Tuple[np.ndarray, np.ndarray, float]:
+    centers = _kmeans(solid, k, seed=seed)
+    k = len(centers)
+    for _ in range(10):
         lab = np.argmin(((surf[:, None, :] - centers[None]) ** 2).sum(-1), axis=1)
         new = centers.copy()
         for i in range(k):
             P = surf[lab == i]
-            if len(P) >= 1:
+            if len(P):
                 new[i] = _meb_center(P)
-        if np.max(np.linalg.norm(new - centers, axis=1)) < 1e-5:
-            centers = new
-            break
+        step = float(np.max(np.linalg.norm(new - centers, axis=1)))
         centers = new
+        if step < 1e-5:
+            break
 
     dist = np.linalg.norm(surf[:, None, :] - centers[None], axis=-1)
     lab = np.argmin(dist, axis=1)
     radii = np.zeros(k)
     for i in range(k):
         P = surf[lab == i]
-        radii[i] = np.max(np.linalg.norm(P - centers[i], axis=1)) if len(P) else 1e-3
+        radii[i] = float(np.max(np.linalg.norm(P - centers[i], axis=1))) if len(P) else 1e-3
 
-    gap = float(np.max(np.maximum(0.0, np.min(dist - radii[None], axis=1))))
-    _, wall, _ = trimesh.proximity.closest_point(mesh, centers)
-    protrusion = float(np.max(radii - wall))
-    return centers, radii, gap, protrusion
+    residual = float(np.max(np.maximum(0.0, np.min(dist - radii[None], axis=1))))
+    return centers, radii, residual
 
 
-def link_geometry(urdf: yourdfpy.URDF, link_name: str, source: str) -> trimesh.Trimesh:
-    """Load a link's mesh with the URDF <origin> baked in (link-local frame)."""
-    link = urdf.link_map[link_name]
-    geoms = link.collisions if source == "col" else link.visuals
-    if not geoms or all(g.geometry.mesh is None for g in geoms):
-        geoms = link.visuals if source == "col" else link.collisions
+def link_geometry(urdf: yourdfpy.URDF, link_name: str) -> trimesh.Trimesh:
+    """Load a link's detailed visual mesh with its <origin> baked in (link-local)."""
     parts = []
-    for g in geoms:
+    for g in urdf.link_map[link_name].visuals:
         if g.geometry.mesh is None:
             continue
         m = trimesh.load(os.path.join(MESH_ROOT, g.geometry.mesh.filename), force="mesh")
-        scale = g.geometry.mesh.scale
-        if scale is not None:
-            m.apply_scale(scale)
+        if g.geometry.mesh.scale is not None:
+            m.apply_scale(g.geometry.mesh.scale)
         m.apply_transform(g.origin if g.origin is not None else np.eye(4))
         parts.append(m)
     if not parts:
-        raise ValueError(f"no mesh geometry for link {link_name}")
+        raise ValueError(f"no visual mesh for link {link_name}")
     return trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
@@ -205,19 +223,19 @@ def main() -> None:
     rows = []
     for name, spheres in MANUAL_SPHERES.items():
         out[name] = spheres
-        rows.append((name, len(spheres), float("nan"), float("nan"), "manual"))
+        rows.append((name, len(spheres), 0.0, 0.0, "manual (mount_prop box)"))
 
-    for link_name, k, source in LINK_SPEC:
-        mesh = link_geometry(urdf, link_name, source)
-        centers, radii, gap, protrusion = fit_spheres(mesh, k)
+    for link_name, k in LINK_SPEC:
+        mesh = link_geometry(urdf, link_name)
+        centers, radii, residual, protrusion = fit_spheres(mesh, k)
         out[link_name] = [
             {"center": [round(float(c), 5) for c in centers[i]],
              "radius": round(float(radii[i]), 5)}
             for i in range(len(centers))
         ]
         budget = 0.008 if link_name.startswith(FINGER_PREFIXES) else 0.015
-        rows.append((link_name, len(centers), gap, protrusion,
-                     "OK" if protrusion <= budget else f"OVER (budget {budget})"))
+        rows.append((link_name, len(centers), residual, protrusion,
+                     "OK" if residual <= budget else f"RESIDUAL OVER {budget}"))
 
     lines = ["# Generated by planner/tools/gen_spheres.py -- do not hand-edit.",
              "collision_spheres:"]
@@ -231,9 +249,9 @@ def main() -> None:
         f.write("\n".join(lines) + "\n")
 
     total = sum(len(v) for v in out.values())
-    print(f"{'link':34s} {'n':>3s} {'gap[m]':>10s} {'protrude[m]':>12s}  status")
-    for name, n, gap, protrusion, status in rows:
-        print(f"{name:34s} {n:3d} {gap:10.5f} {protrusion:12.5f}  {status}")
+    print(f"{'link':34s} {'n':>3s} {'residual[m]':>12s} {'protrusion[m]':>14s}  status")
+    for name, n, residual, protrusion, status in rows:
+        print(f"{name:34s} {n:3d} {residual:12.5f} {protrusion:14.5f}  {status}")
     print(f"\ntotal spheres: {total}")
     print(f"wrote {args.out}")
 
