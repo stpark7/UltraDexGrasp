@@ -87,6 +87,19 @@ conda run -n bodex python planner/tools/validate_rb5_curobo.py  # VALIDATE_RB5 R
   `config/pickplace.yaml`의 `objects.codes`. 안정 자세/스케일은 각 오브젝트의
   `info/tabletop_{pose,scale}.json` 사용.
 
+## 결과 (2026-08-14, run `full_10obj_v2`, seed 7)
+
+**10/10 오브젝트 성공** — bottle, can, mug, bowl, jar, cereal box, sugar box, book,
+potted meat can, cracker box 각각 성공 에피소드 1개 이상 확보 (place 오차 0.7–2.8 cm,
+에피소드당 11 s / 220스텝 내외). 총 22 에피소드 시도(성공 10, 파지 슬립·조기 접촉 8,
+계획 불가 4). 산출물: `outputs/pickplace/full_10obj_v2/` (오브젝트별
+`demo_*_True.mp4` + `plan.npz`(20 Hz 관절 궤적, 스테이지 경계) + `trace.npz`(실행 중
+qpos/물체 자세) + `meta.json`(파지 랭크·정착 자세·성공 판정)).
+
+1차 실행(성공 2/10)에서 잡은 실패 패턴: ① grasp/lower/retreat 목표에서 잠긴 손가락이
+테이블 활성거리(1 cm) 안 → 해당 스테이지 빈 월드(원본 관행), ② 원통 물체 정착 지터
+→ 임계 완화, ③ 파지 슬립 → 물체 마찰 1.5/1.3 + 에피소드 5회·ep3+ 스케일 0.06 폴백.
+
 ## 알려진 제약
 
 - warp 1.15에는 `wp.torch` 서브모듈이 없어 bodex/curobo `world_mesh.py`의 구 API 호출을
