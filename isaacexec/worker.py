@@ -41,7 +41,7 @@ def save_video(images, path, fps=20):
 def do_reset(env, cmd, config):
     env.spawn_object(os.path.join(cmd['object_dir'], 'mesh', 'simplified.obj'),
                      cmd['scale'], cmd['position'], cmd['orientation_wxyz'],
-                     friction=(0.9, 0.8))
+                     friction=(1.5, 1.3))  # 파지 슬립 방지 (SAPIEN 기본 2.0에 준함)
     info = env.reset_to_home(settle_object=True)
     for _ in range(10):
         env.world.render()

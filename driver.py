@@ -154,8 +154,10 @@ def main():
             for ep in range(config['run']['episodes_per_object']):
                 ep_dir = os.path.join(obj_out, f'ep{ep:02d}')
                 os.makedirs(ep_dir, exist_ok=True)
-                scale, pose_idx, rest_z, quat = choose_scale_and_pose(
-                    obj_dir, config['objects']['scale_preferred'], rng)
+                preferred = config['objects']['scale_preferred']
+                if ep >= config['run'].get('scale_fallback_after', 99):
+                    preferred = config['run'].get('scale_fallback', preferred)
+                scale, pose_idx, rest_z, quat = choose_scale_and_pose(obj_dir, preferred, rng)
                 x = rng.uniform(*ws['x'])
                 y = rng.uniform(*ws['y'])
                 pos = [x, y, table_h + rest_z + 0.005]

@@ -274,10 +274,13 @@ class PickPlacePlanner:
         plan_cfg = MotionGenPlanConfig(max_attempts=120, timeout=30.0, enable_graph_attempt=10, ik_fail_return=5)
 
         def plan_arm(start_q, goal_pq, hand_lock_q, world_dict):
-            # rollout.py stage-0 순서: reset → clear_world_cache → update_world → 손 재잠금
+            # rollout.py stage-0 순서: reset → clear_world_cache → update_world → 손 재잠금.
+            # world_dict=None이면 빈 월드(원본의 stage1-2 clear_world_cache 관행) — grasp/lower/
+            # retreat 목표는 잠긴 손가락이 테이블 활성거리(1 cm) 안이라 테이블 월드로는 전멸한다.
             self.motion_gen.reset(reset_seed=False)
             self.motion_gen.clear_world_cache()
-            self.motion_gen.update_world(WorldConfig.from_dict(world_dict))
+            if world_dict is not None:
+                self.motion_gen.update_world(WorldConfig.from_dict(world_dict))
             self._relock_motion_gen_hand(hand_lock_q)
             start = JointState.from_position(torch.from_numpy(np.asarray(start_q, dtype=np.float32)).unsqueeze(0).cuda())
             res = self.motion_gen.plan_single(start, Pose.from_list(np.asarray(goal_pq, dtype=float).tolist()), plan_cfg)
@@ -291,10 +294,14 @@ class PickPlacePlanner:
 
         arm0 = plan_arm(start_arm_q, pregrasp_pose, key_qposes[0], world_with_obj)
         if arm0 is None:
+            # pregrasp 목표가 활성거리 마진에 걸리면 테이블 단독 월드로 1회 폴백
+            # (후보는 이미 RobotWorld의 테이블+물체 충돌 필터를 통과함)
+            arm0 = plan_arm(start_arm_q, pregrasp_pose, key_qposes[0], world_table_only)
+        if arm0 is None:
             return {'ok': False, 'reason': 'plan_s0_approach'}
         stages.append((0, arm0, hand_home, key_qposes[0]))
 
-        arm1 = plan_arm(arm0[-1], grasp_pose, key_qposes[0], world_table_only)
+        arm1 = plan_arm(arm0[-1], grasp_pose, key_qposes[0], None)
         if arm1 is None:
             return {'ok': False, 'reason': 'plan_s1_close'}
         stages.append((1, arm1, key_qposes[0], key_qposes[1]))
@@ -312,7 +319,7 @@ class PickPlacePlanner:
             return {'ok': False, 'reason': 'plan_s4_transport'}
         stages.append((4, arm4, key_qposes[2], key_qposes[2]))
 
-        arm5 = plan_arm(arm4[-1], lower_pose, key_qposes[2], world_table_only)
+        arm5 = plan_arm(arm4[-1], lower_pose, key_qposes[2], None)
         if arm5 is None:
             return {'ok': False, 'reason': 'plan_s5_lower'}
         stages.append((5, arm5, key_qposes[2], key_qposes[2]))
@@ -320,7 +327,7 @@ class PickPlacePlanner:
         n6 = 15
         stages.append((6, np.tile(arm5[-1], (n6, 1)), key_qposes[2], key_qposes[0]))
 
-        arm7 = plan_arm(arm5[-1], retreat_pose, key_qposes[0], world_table_only)
+        arm7 = plan_arm(arm5[-1], retreat_pose, key_qposes[0], None)
         if arm7 is None:
             return {'ok': False, 'reason': 'plan_s7_retreat'}
         stages.append((7, arm7, key_qposes[0], key_qposes[0]))

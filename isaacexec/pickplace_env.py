@@ -220,7 +220,8 @@ class PickPlaceEnv:
         self.object_init_pose = self.get_object_pose()
         return info
 
-    def warm_up(self, min_steps=20, max_steps=100, lin_vel_thresh=0.002, ang_vel_thresh=0.01, stable_steps=10):
+    def warm_up(self, min_steps=20, max_steps=160, lin_vel_thresh=0.005, ang_vel_thresh=0.05, stable_steps=10):
+        # ang 0.05 rad/s: 원통형 물체(jar/can)의 미세 롤 지터는 정착으로 간주 (실측: 100스텝 타임아웃)
         has_object = self.object is not None
         num_steps = max_steps if has_object else min_steps
         stable_count = 0

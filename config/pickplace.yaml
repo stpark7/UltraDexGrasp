@@ -55,6 +55,8 @@ objects:
 
 run:
   out_dir: 'outputs/pickplace'
-  episodes_per_object: 3         # 성공 1개 나오면 다음 오브젝트로
+  episodes_per_object: 5         # 성공 1개 나오면 다음 오브젝트로
   successes_per_object: 1
+  scale_fallback_after: 3        # 이 에피소드부터 scale_fallback 사용 (큰/미끄러운 물체 대응)
+  scale_fallback: 0.06
   video_fps: 20
