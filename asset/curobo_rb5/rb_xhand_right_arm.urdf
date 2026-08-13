@@ -1,0 +1,1569 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<robot
+  name="rb_xhand_right_testbed">
+  <link
+    name="base">
+    <camera
+      name="head_camera" overlay="true" width="640" height="360">
+      <origin
+        xyz="-0.16 0.61 1.495" rpy="1.0 0.0 -2.2" />
+      <fovy
+        value="65" />
+      <near
+        value="0.01" />
+      <far
+        value="10.0" />
+    </camera>
+  </link>
+  <link
+    name="link0">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link0.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.004611698222 0.03898757932 0.04950963292" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link0_remeshed.obj" sharp="15.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="base_fixed_joint" type="fixed">
+    <origin
+      rpy="0 0 1.57079632679" xyz="0 0 0.845" />
+    <parent
+      link="base" />
+    <child
+      link="link0" />
+  </joint>
+  <link
+    name="link1">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link1.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.003400215292 -0.03031966675 -0.00917164727" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link1_remeshed.obj" sharp="14.0" />
+      </geometry>
+    </collision>
+    <inertial>
+      <origin
+        rpy="0 0 0" xyz="0.000057 -0.005795 -0.034516" />
+      <mass
+        value="4.147" />
+      <inertia
+        ixx="0.008787118" ixy="-8.564e-06" ixz="-8.047e-06" iyy="0.008888636" iyz="0.000893025"
+        izz="0.007845924" />
+    </inertial>
+  </link>
+  <link
+    name="link2">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link2.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.004423098835 -0.1178522527 0.2156776851" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link2_remeshed.obj" sharp="25.0" />
+      </geometry>
+    </collision>
+    <inertial>
+      <origin
+        rpy="0 0 0" xyz="-0.000037 -0.121603 0.212933" />
+      <mass
+        value="9.633" />
+      <inertia
+        ixx="0.392214367" ixy="-1.4684e-05" ixz="-5.721e-05" iyy="0.388914548" iyz="0.000255706"
+        izz="0.021949397" />
+    </inertial>
+  </link>
+  <link
+    name="link3">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link3.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.002282317194 -0.0111323442 0.3603021196" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link3_remeshed.obj" sharp="16.0" />
+      </geometry>
+    </collision>
+    <inertial>
+      <origin
+        rpy="0 0 0" xyz="0.000021 -0.015845 0.202568" />
+      <mass
+        value="3.915" />
+      <inertia
+        ixx="0.112039835" ixy="-1.006e-06" ixz="1.4848e-05" iyy="0.111790094" iyz="0.002092668"
+        izz="0.007569107" />
+    </inertial>
+  </link>
+  <link
+    name="link4">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link4.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.00577910276 -0.09323894351 0.003259638709" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link4_remeshed.obj" sharp="14.0" />
+      </geometry>
+    </collision>
+    <inertial>
+      <origin
+        rpy="0 0 0" xyz="0.000057 -0.106332 0.025881" />
+      <mass
+        value="1.452" />
+      <inertia
+        ixx="0.001629031" ixy="3.99e-07" ixz="2.37e-07" iyy="0.001558024" iyz="0.000127282"
+        izz="0.001224887" />
+    </inertial>
+  </link>
+  <link
+    name="link5">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link5.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.007280111103 -0.01599344939 -0.01317732109" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link5_remeshed.obj" sharp="15.0" />
+      </geometry>
+    </collision>
+    <inertial>
+      <origin
+        rpy="0 0 0" xyz="-0.000028 -0.025911 -0.004363" />
+      <mass
+        value="1.454" />
+      <inertia
+        ixx="0.001631445" ixy="1.764e-06" ixz="2.2e-07" iyy="0.001226962" iyz="0.000127473"
+        izz="0.001560416" />
+    </inertial>
+  </link>
+  <link
+    name="link6">
+    <visual>
+      <geometry>
+        <mesh
+          filename="rb5_850e/visual/link6.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.004227040628 -0.07744668768 -0.002551783652" />
+      <geometry>
+        <mesh
+          filename="rb5_850e/collision/link6_remeshed.obj" sharp="11.0" />
+      </geometry>
+    </collision>
+    <inertial>
+      <origin
+        rpy="0 0 0" xyz="-0.000002 -0.079964 -0.000494" />
+      <mass
+        value="0.243" />
+      <inertia
+        ixx="0.000147823" ixy="2.46e-07" ixz="6.43e-07" iyy="0.000243703" iyz="-5.54e-07"
+        izz="0.000142339" />
+    </inertial>
+  </link>
+  <link
+    name="tcp">
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 -0.78539816339 0" />
+      <geometry>
+        <mesh
+          filename="accessory/visual/tcp_ft_coupler.obj" />
+      </geometry>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 -0.78539816339 0" xyz="0.03508079792 -0.05285509779 -0.00465649783" />
+      <geometry>
+        <mesh
+          filename="accessory/collision/tcp_ft_coupler_remeshed.obj" sharp="17.0" />
+      </geometry>
+    </collision>
+    <camera
+      name="tool_camera" overlay="true" width="640" height="480">
+      <origin
+        xyz="0.0 0.0 -0.1" rpy="1.57079632679 3.141592 3.141592" />
+      <fovy
+        value="55" />
+      <near
+        value="0.01" />
+      <far
+        value="10.0" />
+    </camera>
+  </link>
+  <joint
+    name="base" type="revolute">
+    <origin
+      rpy="0 0 0" xyz="0 0 0.1692" />
+    <parent
+      link="link0" />
+    <child
+      link="link1" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      effort="10" lower="-3.14" upper="3.14" velocity="3.14" />
+  </joint>
+  <joint
+    name="shoulder" type="revolute">
+    <origin
+      rpy="0 0 0" xyz="0 0 0" />
+    <parent
+      link="link1" />
+    <child
+      link="link2" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      effort="10" lower="-3.14" upper="3.14" velocity="3.14" />
+  </joint>
+  <joint
+    name="elbow" type="revolute">
+    <origin
+      rpy="0 0 0" xyz="0 0 0.425" />
+    <parent
+      link="link2" />
+    <child
+      link="link3" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      effort="10" lower="-3.14" upper="3.14" velocity="3.14" />
+  </joint>
+  <joint
+    name="wrist1" type="revolute">
+    <origin
+      rpy="0 0 0" xyz="0 0 0.392" />
+    <parent
+      link="link3" />
+    <child
+      link="link4" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      effort="10" lower="-3.14" upper="3.14" velocity="3.14" />
+  </joint>
+  <joint
+    name="wrist2" type="revolute">
+    <origin
+      rpy="0 0 0" xyz="0 -0.1107 0.1107" />
+    <parent
+      link="link4" />
+    <child
+      link="link5" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      effort="10" lower="-3.14" upper="3.14" velocity="3.14" />
+  </joint>
+  <joint
+    name="wrist3" type="revolute">
+    <origin
+      rpy="0 0 0" xyz="0 0 0" />
+    <parent
+      link="link5" />
+    <child
+      link="link6" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      effort="10" lower="-3.14" upper="3.14" velocity="3.14" />
+  </joint>
+  <joint
+    name="tcp_joint" type="fixed">
+    <origin
+      rpy="0 0 0" xyz="0 -0.0967 0" />
+    <parent
+      link="link6" />
+    <child
+      link="tcp" />
+  </joint>
+  <link
+    name="right_hand_link">
+    <inertial>
+      <origin
+        xyz="0.010035126340455 -0.00366835056360167 0.0582695212892126" rpy="0 0 0" />
+      <mass
+        value="0.53851506" />
+      <inertia
+        ixx=".00064186" ixy="0.00000002" ixz="-0.00000217" iyy="0.00046434" iyz="0.00005134"
+        izz="0.00027538" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_link.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.002209714982 -0.003913835936 0.0807656806" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_remeshed.obj" sharp="13.0" />
+      </geometry>
+    </collision>
+  </link>
+  <link
+    name="right_hand_ee_link">
+    <inertial>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <mass
+        value="0.00000565" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_ee_link.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_ee_joint" type="fixed">
+    <origin
+      xyz="0 0 0.065" rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_ee_link" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_back_link">
+    <inertial>
+      <origin
+        xyz="-0.0140081519632461 -0.00149245332244742 -0.000647126026633069" rpy="0 0 0" />
+      <mass
+        value="0.00000002" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_back_link.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_back_joint" type="fixed">
+    <origin
+      xyz="0 0 0.065" rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_back_link" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_thumb_bend_link">
+    <inertial>
+      <origin
+        xyz="-0.00116534489100702 0.0144358799903649 5.40665183232092e-05" rpy="0 0 0" />
+      <mass
+        value="0.01151453" />
+      <inertia
+        ixx="0.00000155" ixy="-0.00000003" ixz="0.00000000001" iyy="0.00000062" iyz="0.00000007"
+        izz="0.00000157" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_thumb_bend_link.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_thumb_bend_joint" type="revolute">
+    <origin
+      xyz="0.0095 0.0228 0.0305" rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_thumb_bend_link" />
+    <axis
+      xyz="0 0 -1" />
+    <limit
+      lower="0" upper="1.832" effort="1.1" velocity="8.63" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_thumb_rota_link1">
+    <inertial>
+      <origin
+        xyz="-0.00036176505273174 0.0287681485595387 0.00133929684947857" rpy="0 0 0" />
+      <mass
+        value="0.1322853" />
+      <inertia
+        ixx="0.00003665" ixy="-0.00000788" ixz="0.00000198" iyy="0.00001694" iyz="0.00000185"
+        izz="0.00004358" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_thumb_rota_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.008211480184 0.04468698849 -0.002472943769" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_thumb_1_remeshed.obj" sharp="16.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_thumb_rota_joint1" type="revolute">
+    <origin
+      xyz="0.0083177 0.028599 -0.00178" rpy="0 0.2618 -0.0407" />
+    <parent
+      link="right_hand_thumb_bend_link" />
+    <child
+      link="right_hand_thumb_rota_link1" />
+    <axis
+      xyz="1 0 0" />
+    <limit
+      lower="-0.698" upper="1.57" effort="1.1" velocity="8.63" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_thumb_rotaback_link1">
+    <inertial>
+      <origin
+        xyz="0.00143342397772657 -0.0296289408961753 -0.00759117851370326" rpy="0 0 0" />
+      <mass
+        value="0.00000006" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_thumb_rotaback_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_thumb_rotaback_joint1" type="fixed">
+    <origin
+      xyz="0 0.0553000000000007 0" rpy="0 0 0" />
+    <parent
+      link="right_hand_thumb_rota_link1" />
+    <child
+      link="right_hand_thumb_rotaback_link1" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_thumb_rota_link2">
+    <inertial>
+      <origin
+        xyz="-0.000881604281134662 0.0225339954987271 0.000614550644508979" rpy="0 0 0" />
+      <mass
+        value="0.03516871" />
+      <inertia
+        ixx="0.00000779" ixy="-0.00000002" ixz="0.00000034" iyy="0.0000035" iyz="-0.00000018"
+        izz="0.00000896" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_thumb_rota_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.0005842811235 -0.001949526568 -0.001055671126" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_thumb_2_remeshed.obj" sharp="13.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_thumb_rota_joint2" type="revolute">
+    <origin
+      xyz="0 0.0553 0" rpy="0 0 0" />
+    <parent
+      link="right_hand_thumb_rota_link1" />
+    <child
+      link="right_hand_thumb_rota_link2" />
+    <axis
+      xyz="1 0 0" />
+    <limit
+      lower="0" upper="1.57" effort="0.4" velocity="14.38" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_thumb_rotaback_link2">
+    <inertial>
+      <origin
+        xyz="-0.000532663554883375 -0.0258393181739458 -0.00924631111128287" rpy="0 0 0" />
+      <mass
+        value="0.00000004" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_thumb_rotaback_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_thumb_rotaback_joint2" type="fixed">
+    <origin
+      xyz="0 0.0502276499414863 0" rpy="0 0 0" />
+    <parent
+      link="right_hand_thumb_rota_link2" />
+    <child
+      link="right_hand_thumb_rotaback_link2" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_thumb_rota_tip">
+    <inertial>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <mass
+        value="0.00000565" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_thumb_rota_tip.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_thumb_rota_joint3" type="fixed">
+    <origin
+      xyz="0 0.0502276499414863 0" rpy="0 0 0" />
+    <parent
+      link="right_hand_thumb_rota_link2" />
+    <child
+      link="right_hand_thumb_rota_tip" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_index_bend_link">
+    <inertial>
+      <origin
+        xyz="-0.000715851164577249 0.000118997558760756 0.0111903014853532" rpy="0 0 0" />
+      <mass
+        value="0.068721" />
+      <inertia
+        ixx="0.00001643" ixy="0.00000000001" ixz="0.00000013" iyy="0.00001707" iyz="-0.00000011"
+        izz="0.00000343" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_index_bend_link.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1.0" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_index_bend_joint" type="revolute">
+    <origin
+      xyz="0.0065 0.0265 0.0899" rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_index_bend_link" />
+    <axis
+      xyz="-1 0 0" />
+    <limit
+      lower="-0.174" upper="0.174" effort="0.4" velocity="14.38" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_index_rota_link1">
+    <inertial>
+      <origin
+        xyz="0.00063293051295399 0.00013300810657332 0.0355868719939061" rpy="0 0 0" />
+      <mass
+        value="0.06298297" />
+      <inertia
+        ixx="0.00001686" ixy="0.00000000001" ixz="-0.00000019" iyy="0.00001738" iyz="-0.00000028"
+        izz="0.0000032" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_index_rota_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.005316675689 -0.002774295262 0.02596754685" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_index_1_remeshed.obj" sharp="24.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_index_joint1" type="revolute">
+    <origin
+      xyz="0 0 0.0178" rpy="0 0 0" />
+    <parent
+      link="right_hand_index_bend_link" />
+    <child
+      link="right_hand_index_rota_link1" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="1.1" velocity="8.63" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_index_rotaback_link1">
+    <inertial>
+      <origin
+        xyz="-0.0115948039989203 -0.000148034626475925 -0.0241234086564007" rpy="0 0 0" />
+      <mass
+        value="0.00000002" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_index_rotaback_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_index_rotaback_joint1" type="fixed">
+    <origin
+      xyz="0 0 0.0557999999999955" rpy="0 0 0" />
+    <parent
+      link="right_hand_index_rota_link1" />
+    <child
+      link="right_hand_index_rotaback_link1" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0"
+      friction="0" />
+  </joint>
+  <link
+    name="right_hand_index_rota_link2">
+    <inertial>
+      <origin
+        xyz="0.00119905190206782 -0.000248361661986104 0.0213789854478679" rpy="0 0 0" />
+      <mass
+        value="0.01582395" />
+      <inertia
+        ixx="0.00000283" ixy="0.00000000001" ixz="-0.00000007" iyy="0.00000277" iyz="-0.00000012"
+        izz="0.00000085" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_index_rota_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.002383947802 -0.0005243456528 -0.0008624980737" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_index_2_remeshed.obj" sharp="14.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_index_joint2" type="revolute">
+    <origin
+      xyz="0 0 0.0558" rpy="0 0 0" />
+    <parent
+      link="right_hand_index_rota_link1" />
+    <child
+      link="right_hand_index_rota_link2" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="0.4" velocity="14.38" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_index_rotaback_link2">
+    <inertial>
+      <origin
+        xyz="-0.00758843721876551 0.00015795043857645 -0.0176655210856158" rpy="0 0 0" />
+      <mass
+        value="0.00000001" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_index_rotaback_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_index_rotaback_joint2" type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089424" rpy="0 0 0" />
+    <parent
+      link="right_hand_index_rota_link2" />
+    <child
+      link="right_hand_index_rotaback_link2" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_index_rota_tip">
+    <inertial>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <mass
+        value="0.00000565" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_index_rota_tip.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_index_rota_joint3"
+    type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089424" rpy="0 0 0" />
+    <parent
+      link="right_hand_index_rota_link2" />
+    <child
+      link="right_hand_index_rota_tip" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_mid_link1">
+    <inertial>
+      <origin
+        xyz="0.000530417592106097 3.58049083658378e-05 0.033278467115721" rpy="0 0 0" />
+      <mass
+        value="0.06298297" />
+      <inertia
+        ixx="0.00001681" ixy="0.00000000001" ixz="-0.00000087" iyy="0.00001738" iyz="-0.00000028"
+        izz="0.00000325" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_mid_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.003785485715 -0.0001131025442 0.01891170448" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_mid_1_remeshed.obj" sharp="27.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_mid_joint1" type="revolute">
+    <origin
+      xyz="0.0065 0.004 0.1082"
+      rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_mid_link1" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="1.1" velocity="8.63" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_midback_link1">
+    <inertial>
+      <origin
+        xyz="-0.0115948039977618 -0.000148034759331951 -0.0241234077138271" rpy="0 0 0" />
+      <mass
+        value="0.00000002" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_midback_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_midback_joint1" type="fixed">
+    <origin
+      xyz="0 0 0.0558" rpy="0 0 0" />
+    <parent
+      link="right_hand_mid_link1" />
+    <child
+      link="right_hand_midback_link1" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_mid_link2">
+    <inertial>
+      <origin
+        xyz="0.00119905190206755 -0.000248361661996566 0.0213789854478682" rpy="0 0 0" />
+      <mass
+        value="0.01582395" />
+      <inertia
+        ixx="0.00000287" ixy="-0.00000001" ixz="-0.00000019" iyy="0.00000283" iyz="-0.00000012"
+        izz="0.00000087" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_mid_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.002383947802 -0.0005243456528 -0.0008624980737" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_mid_2_remeshed.obj" sharp="14.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_mid_joint2" type="revolute">
+    <origin
+      xyz="0 0 0.0558" rpy="0 0 0" />
+    <parent
+      link="right_hand_mid_link1" />
+    <child
+      link="right_hand_mid_link2" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="0.4" velocity="14.38" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_midback_link2">
+    <inertial>
+      <origin
+        xyz="-0.00758843721876527 0.000157950438608734 -0.0176655210856121" rpy="0 0 0" />
+      <mass
+        value="0.00000001" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_midback_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_midback_joint2" type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089416" rpy="0 0 0" />
+    <parent
+      link="right_hand_mid_link2" />
+    <child
+      link="right_hand_midback_link2" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_mid_tip">
+    <inertial>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <mass
+        value="0.00000565" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_mid_tip.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_mid_joint3" type="fixed">
+    <origin
+      xyz="0 0 0.042248" rpy="0 0 0" />
+    <parent
+      link="right_hand_mid_link2" />
+    <child
+      link="right_hand_mid_tip" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_ring_link1">
+    <inertial>
+      <origin
+        xyz="0.000530417592105675 3.58049083603318e-05 0.0332784671157224" rpy="0 0 0" />
+      <mass
+        value="0.06298297" />
+      <inertia
+        ixx="0.00001681" ixy="0.00000000001" ixz="-0.00000087" iyy="0.00001738" iyz="-0.00000028"
+        izz="0.00000325" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_ring_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.003785485715 -0.0001131025442 0.01891170448" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_ring_1_remeshed.obj" sharp="27.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_ring_joint1" type="revolute">
+    <origin
+      xyz="0.0065 -0.016 0.1052" rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_ring_link1" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="1.1" velocity="8.63" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_ringback_link1">
+    <inertial>
+      <origin
+        xyz="-0.0115948040042931 -0.000148034878525431 -0.0241234080984737" rpy="0 0 0" />
+      <mass
+        value="0.00000002" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_ringback_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_ringback_joint1" type="fixed">
+    <origin
+      xyz="0 0 0.0558" rpy="0 0 0" />
+    <parent
+      link="right_hand_ring_link1" />
+    <child
+      link="right_hand_ringback_link1" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_ring_link2">
+    <inertial>
+      <origin
+        xyz="0.00119905192644367 -0.000248361559624762 0.0213789854805378" rpy="0 0 0" />
+      <mass
+        value="0.01582395" />
+      <inertia
+        ixx="0.00000287" ixy="-0.00000001" ixz="-0.00000019" iyy="0.00000283" iyz="-0.00000012"
+        izz="0.00000087" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_ring_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.002383947802 -0.0005243456528 -0.0008624980737" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_ring_2_remeshed.obj" sharp="14.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_ring_joint2" type="revolute">
+    <origin
+      xyz="0 0 0.0558" rpy="0 0 0" />
+    <parent
+      link="right_hand_ring_link1" />
+    <child
+      link="right_hand_ring_link2" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="0.4" velocity="14.38" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_ringback_link2">
+    <inertial>
+      <origin
+        xyz="-0.00758843721876704 0.000157950438643945 -0.0176655210856309" rpy="0 0 0" />
+      <mass
+        value="0.00000001" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_ringback_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_ringback_joint2" type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089404" rpy="0 0 0" />
+    <parent
+      link="right_hand_ring_link2" />
+    <child
+      link="right_hand_ringback_link2" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_ring_tip">
+    <inertial>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <mass
+        value="0.00000565" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_ring_tip.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_ring_joint3" type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089404" rpy="0 0 0" />
+    <parent
+      link="right_hand_ring_link2" />
+    <child
+      link="right_hand_ring_tip" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_pinky_link1">
+    <inertial>
+      <origin
+        xyz="0.00053041759210553 3.58049083602902e-05 0.0332784671157224" rpy="0 0 0" />
+      <mass
+        value="0.06298297" />
+      <inertia
+        ixx="0.00001681" ixy="0.00000000001" ixz="-0.00000087" iyy="0.00001738" iyz="-0.00000028"
+        izz="0.00000325" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_pinky_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="0.003785485715 -0.0001131025442 0.01891170448" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_pinky_1_remeshed.obj" sharp="27.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_pinky_joint1" type="revolute">
+    <origin
+      xyz="0.0065 -0.036 0.1022" rpy="0 0 0" />
+    <parent
+      link="right_hand_link" />
+    <child
+      link="right_hand_pinky_link1" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="1.1" velocity="8.63" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_pinkyback_link1">
+    <inertial>
+      <origin
+        xyz="-0.0115948039527258 -0.000148033943928788 -0.0241234090857975" rpy="0 0 0" />
+      <mass
+        value="0.00000002" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_pinkyback_link1.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_pinkyback_joint1" type="fixed">
+    <origin
+      xyz="0 0 0.0558000000000001" rpy="0 0 0" />
+    <parent
+      link="right_hand_pinky_link1" />
+    <child
+      link="right_hand_pinkyback_link1" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_pinky_link2">
+    <inertial>
+      <origin
+        xyz="0.001199051902067 -0.000248361662016403 0.0213789854478657" rpy="0 0 0" />
+      <mass
+        value="0.01582395" />
+      <inertia
+        ixx="0.00000287" ixy="-0.00000001" ixz="-0.00000019" iyy="0.00000283" iyz="-0.00000012"
+        izz="0.00000087" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_pinky_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        rpy="0 0 0" xyz="-0.002383947802 -0.0005243456528 -0.0008624980737" />
+      <geometry>
+        <mesh
+          filename="xhand_right/collision/right_hand_pinky_2_remeshed.obj" sharp="14.0" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="right_hand_pinky_joint2" type="revolute">
+    <origin
+      xyz="0 0 0.0558" rpy="0 0 0" />
+    <parent
+      link="right_hand_pinky_link1" />
+    <child
+      link="right_hand_pinky_link2" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="0" upper="1.919" effort="0.4" velocity="14.38" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_pinkyback_link2">
+    <inertial>
+      <origin
+        xyz="-0.00758843721876425 0.000157950438630629 -0.0176655210855414" rpy="0 0 0" />
+      <mass
+        value="0.00000001" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_pinkyback_link2.stl" />
+      </geometry>
+      <material
+        name="RAL_9003_Signal_White">
+        <color
+          rgba="0.941 0.941 0.941 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_pinkyback_joint2" type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089405" rpy="0 0 0" />
+    <parent
+      link="right_hand_pinky_link2" />
+    <child
+      link="right_hand_pinkyback_link2" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <link
+    name="right_hand_pinky_tip">
+    <inertial>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <mass
+        value="0.00000565" />
+      <inertia
+        ixx="0.00000000001" ixy="0.00000000001" ixz="0.00000000001" iyy="0.00000000001"
+        iyz="0.00000000001" izz="0.00000000001" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="xhand_right/visual/right_hand_pinky_tip.stl" />
+      </geometry>
+      <material
+        name="RAL_9005_Jet_Black">
+        <color
+          rgba="0.055 0.055 0.063 1" />
+      </material>
+    </visual>
+  </link>
+  <joint
+    name="right_hand_pinky_joint3" type="fixed">
+    <origin
+      xyz="0 0 0.0422482924089405" rpy="0 0 0" />
+    <parent
+      link="right_hand_pinky_link2" />
+    <child
+      link="right_hand_pinky_tip" />
+    <axis
+      xyz="0 0 0" />
+    <dynamics
+      damping="0" friction="0" />
+  </joint>
+  <joint
+    name="attach_right_hand" type="fixed">
+    <origin
+      xyz="0 -0.0669 0"
+      rpy="1.57079632679 -1.57079632679 0" />
+    <parent
+      link="tcp" />
+    <child
+      link="right_hand_link" />
+  </joint>
+</robot>

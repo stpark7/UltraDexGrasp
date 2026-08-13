@@ -13,3 +13,5 @@ asset/
 
 *.so
 *.mp4
+outputs/
+outputs_bringup.log

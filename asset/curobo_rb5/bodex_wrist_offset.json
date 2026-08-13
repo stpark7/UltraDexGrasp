@@ -1,0 +1,75 @@
+{
+  "description": "Pose of the SNU rb_xhand_right_arm.urdf 'right_hand_link' frame expressed in the BODex wrist frame (the 'base' link of ur5e_with_xhand_right.urdf). Apply as T_world_right_hand_link = T_world_bodexbase @ matrix.",
+  "from_frame": "ur5e_with_xhand_right.urdf:base (BODex wrist output frame)",
+  "to_frame": "rb_xhand_right_arm.urdf:right_hand_link",
+  "matrix": [
+    [
+      -6.326794896541845e-06,
+      6.3267948966684685e-06,
+      0.9999999999599716,
+      -0.10000000000000009
+    ],
+    [
+      4.0028333665379397e-11,
+      0.9999999999799858,
+      -6.326794896541844e-06,
+      -0.030000000000000027
+    ],
+    [
+      -0.9999999999799858,
+      7.121135178186715e-22,
+      -6.326794896668469e-06,
+      -0.009999999999999995
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "position": [
+    -0.10000000000000009,
+    -0.030000000000000027,
+    -0.009999999999999995
+  ],
+  "quaternion_wxyz": [
+    0.7071045443196843,
+    2.2368668633819025e-06,
+    0.7071090180392587,
+    -2.2368527112288147e-06
+  ],
+  "verified_max_pos_err": 2.9240894192988514e-07,
+  "verified_max_rot_err": 2.9802322387695312e-08,
+  "basis_change_M": [
+    [
+      0.0,
+      1.0,
+      -0.0
+    ],
+    [
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      -0.0,
+      -1.0
+    ]
+  ],
+  "hand_joint_values_transfer_unchanged": true,
+  "verification": {
+    "protocol": "5 fingertip frames x 50 hand configurations (1 zero + 49 random within URDF limits)",
+    "identity_checked": "T_oldbase_tip(q) == X @ T_snuRHL_tip(q) @ inv(M4)",
+    "max_pos_err": 2.9240894192988514e-07,
+    "max_rot_err": 2.9802322387695312e-08,
+    "plain_form_max_pos_err": 2.9240894192988514e-07,
+    "plain_form_max_rot_err": 3.141592653589793,
+    "plain_form_note": "T_oldbase_tip == X @ T_snuRHL_tip holds for tip origins but not orientations: the tip frames of the two URDFs differ by the same basis change M4.",
+    "basis_change_identity": "T_oldRHL_link(q) == M4 @ T_snuRHL_link(q) @ inv(M4)",
+    "basis_change_max_pos_err": 2.924089419900292e-07,
+    "basis_change_max_rot_err": 2.9802322387695312e-08,
+    "basis_change_links_checked": 17
+  }
+}

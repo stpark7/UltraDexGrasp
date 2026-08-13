@@ -1,0 +1,313 @@
+# cuRobo robot_cfg for the Rainbow Robotics RB5-850E + Robotera XHand (right arm).
+#
+# urdf_path / asset_root_path are repo-relative to `asset/`; the consumer prefixes
+# them (see env/base_env.py in the SAPIEN pipeline, and
+# planner/tools/validate_rb5_curobo.py which prefixes with an absolute path).
+#
+# The URDF has a LINK named `base` (the pedestal root) and, separately, a REVOLUTE
+# JOINT also named `base` (link0 -> link1). cuRobo 0.7.8 keeps link and joint names
+# in separate namespaces and parses this fine, so the URDF is used unpatched.
+#
+# The collision_spheres block below is generated. Regenerate it in place with
+#   conda run -n bodex python planner/tools/gen_spheres.py
+robot_cfg:
+  kinematics:
+    usd_path: null
+    usd_robot_root: null
+    isaac_usd_path: null
+    usd_flip_joints: {}
+    usd_flip_joint_limits: []
+
+    urdf_path: "curobo_rb5/rb_xhand_right_arm.urdf"
+    asset_root_path: "curobo_rb5"
+
+    base_link: "base"
+    ee_link: "right_hand_link"
+    # Must stay null. Any link listed here becomes a goal link for cuRobo's IK, so
+    # MotionGen then tries to satisfy fingertip poses it was never given and every
+    # plan dies with IK_FAIL. Consumers that want fingertip FK should set
+    # link_names on their own copy of this dict (see gate_v2 in
+    # planner/tools/validate_rb5_curobo.py).
+    link_names: null
+    extra_links: null
+
+    # `base` (the pedestal column) and `link0` (the arm's mount seat at z = 0.845)
+    # carry no spheres at all -- not here and not in collision_spheres. Both are
+    # static links embedded in the workbench volume: the world model carries a table
+    # cuboid whose top is at z = 0.845, so spheres on them would permanently
+    # penetrate it and every MotionGen plan would start infeasible. Neither can move
+    # relative to the table, so collision checking them carries no information. The
+    # UR5E reference config in asset/ur5e_with_xhand_urdf_offset_sim2real likewise
+    # starts its collision links at the shoulder.
+    collision_link_names: [
+      'link1', 'link2', 'link3', 'link4', 'link5', 'link6',
+      'tcp',
+      'right_hand_link',
+      'right_hand_thumb_bend_link', 'right_hand_thumb_rota_link1', 'right_hand_thumb_rota_link2',
+      'right_hand_index_bend_link', 'right_hand_index_rota_link1', 'right_hand_index_rota_link2',
+      'right_hand_mid_link1', 'right_hand_mid_link2',
+      'right_hand_ring_link1', 'right_hand_ring_link2',
+      'right_hand_pinky_link1', 'right_hand_pinky_link2'
+    ]
+
+    collision_spheres:
+      link1:
+        - "center": [0.02838, 0.03379, 0.01312]
+          "radius": 0.05447
+        - "center": [0.00898, -0.03548, 0.04922]
+          "radius": 0.05444
+        - "center": [-0.02038, 0.02631, -0.05391]
+          "radius": 0.05486
+        - "center": [-0.04158, -0.04008, -0.00112]
+          "radius": 0.05413
+        - "center": [0.03863, -0.04651, -0.01702]
+          "radius": 0.05394
+        - "center": [0.03217, 0.00875, -0.05808]
+          "radius": 0.05504
+        - "center": [-0.01075, -0.02712, -0.07015]
+          "radius": 0.05443
+        - "center": [-0.02007, 0.01916, 0.02153]
+          "radius": 0.05386
+      link2:
+        - "center": [0.00015, -0.15436, 0.0015]
+          "radius": 0.06971
+        - "center": [-3e-05, -0.15913, 0.42714]
+          "radius": 0.06809
+        - "center": [-0.00026, -0.14535, 0.37319]
+          "radius": 0.06871
+        - "center": [0.0004, -0.10008, 0.42385]
+          "radius": 0.06878
+        - "center": [-0.00048, -0.14939, 0.16904]
+          "radius": 0.06889
+        - "center": [-0.00071, -0.10098, 0.00254]
+          "radius": 0.07011
+        - "center": [0.00051, -0.14804, 0.27291]
+          "radius": 0.06755
+        - "center": [0.00094, -0.14479, 0.0634]
+          "radius": 0.06977
+      link3:
+        - "center": [0.00044, -0.00253, 0.29836]
+          "radius": 0.05943
+        - "center": [-0.00114, 0.00607, 0.38167]
+          "radius": 0.05756
+        - "center": [0.00239, -0.03614, 0.38151]
+          "radius": 0.05725
+        - "center": [-6e-05, -0.03294, 1e-05]
+          "radius": 0.06861
+        - "center": [-0.00103, 0.00278, 0.20865]
+          "radius": 0.06229
+        - "center": [0.01638, 0.00692, 0.05393]
+          "radius": 0.0684
+        - "center": [0.00203, -0.00738, 0.11439]
+          "radius": 0.06511
+        - "center": [-0.02734, -0.01149, 0.05547]
+          "radius": 0.06762
+      link4:
+        - "center": [0.01672, -0.12713, 0.03495]
+          "radius": 0.04248
+        - "center": [0.01436, -0.08845, -0.01839]
+          "radius": 0.04325
+        - "center": [-0.00372, -0.12013, -0.01518]
+          "radius": 0.04283
+        - "center": [-0.02456, -0.08241, -0.00529]
+          "radius": 0.04269
+        - "center": [-0.0202, -0.11272, 0.04364]
+          "radius": 0.04232
+        - "center": [0.01358, -0.07965, 0.03831]
+          "radius": 0.04285
+      link5:
+        - "center": [0.02005, -0.04205, 0.00268]
+          "radius": 0.04246
+        - "center": [0.00283, 0.0155, 0.00789]
+          "radius": 0.04297
+        - "center": [-0.01651, -0.03406, 0.01706]
+          "radius": 0.04271
+        - "center": [-0.01388, 0.0188, -0.02309]
+          "radius": 0.04299
+        - "center": [-0.01464, -0.03791, -0.03027]
+          "radius": 0.04244
+        - "center": [0.02443, 0.00466, -0.02834]
+          "radius": 0.04285
+      link6:
+        - "center": [-0.00826, -0.07594, 0.02636]
+          "radius": 0.03028
+        - "center": [0.00826, -0.07571, -0.02579]
+          "radius": 0.03039
+        - "center": [-0.02598, -0.0758, -0.00795]
+          "radius": 0.03039
+        - "center": [0.02465, -0.07557, 0.00791]
+          "radius": 0.03042
+      tcp:
+        - "center": [0.02602, -0.02229, -0.00012]
+          "radius": 0.03994
+        - "center": [-0.00978, -0.02112, 0.01887]
+          "radius": 0.03994
+        - "center": [0.0004, -0.04494, -0.00021]
+          "radius": 0.03999
+        - "center": [-0.00986, -0.02007, -0.01843]
+          "radius": 0.0399
+      right_hand_link:
+        - "center": [0.00154, 0.01917, 0.0991]
+          "radius": 0.02781
+        - "center": [0.00887, -0.03742, 0.05453]
+          "radius": 0.02734
+        - "center": [0.01503, -0.01807, 0.0194]
+          "radius": 0.0261
+        - "center": [-2e-05, -0.0, 0.00475]
+          "radius": 0.02543
+        - "center": [0.00738, -0.02881, 0.09531]
+          "radius": 0.02766
+        - "center": [0.02154, -0.00292, 0.06754]
+          "radius": 0.02696
+        - "center": [0.01078, 0.03818, 0.06471]
+          "radius": 0.02756
+        - "center": [0.01505, 0.0179, 0.02609]
+          "radius": 0.02685
+      right_hand_thumb_bend_link:
+        - "center": [-0.00057, 0.02458, -0.00084]
+          "radius": 0.01493
+        - "center": [-0.00122, 0.00363, 0.00041]
+          "radius": 0.01502
+      right_hand_thumb_rota_link1:
+        - "center": [-0.00022, 0.02803, 0.00368]
+          "radius": 0.0223
+        - "center": [0.00014, 0.05057, 0.00102]
+          "radius": 0.02239
+        - "center": [-0.00109, 0.0073, -0.00074]
+          "radius": 0.02208
+      right_hand_thumb_rota_link2:
+        - "center": [-0.00027, 0.03323, -0.00338]
+          "radius": 0.01803
+        - "center": [5e-05, -0.00066, -0.00067]
+          "radius": 0.01825
+        - "center": [0.00025, 0.01372, -0.00097]
+          "radius": 0.01818
+      right_hand_index_bend_link:
+        - "center": [-0.00133, 0.0, 0.01631]
+          "radius": 0.01405
+        - "center": [-0.00175, -0.0, 0.003]
+          "radius": 0.01502
+      right_hand_index_rota_link1:
+        - "center": [-0.00101, 0.00074, 0.05374]
+          "radius": 0.0142
+        - "center": [0.00086, 0.0002, 0.01896]
+          "radius": 0.01438
+        - "center": [0.00118, -0.00026, 0.03591]
+          "radius": 0.01433
+      right_hand_index_rota_link2:
+        - "center": [0.00229, 7e-05, 0.03094]
+          "radius": 0.01249
+        - "center": [-0.00115, 0.0, 0.00143]
+          "radius": 0.01267
+        - "center": [0.00011, -5e-05, 0.01516]
+          "radius": 0.01255
+      right_hand_mid_link1:
+        - "center": [0.00138, -0.00037, 0.02939]
+          "radius": 0.01609
+        - "center": [-0.00057, 0.00021, 0.00616]
+          "radius": 0.0161
+        - "center": [-0.00011, 0.00061, 0.05212]
+          "radius": 0.01598
+      right_hand_mid_link2:
+        - "center": [0.00229, 7e-05, 0.03094]
+          "radius": 0.01249
+        - "center": [-0.00115, 0.0, 0.00143]
+          "radius": 0.01267
+        - "center": [0.00011, -5e-05, 0.01516]
+          "radius": 0.01255
+      right_hand_ring_link1:
+        - "center": [0.00138, -0.00037, 0.02939]
+          "radius": 0.01609
+        - "center": [-0.00057, 0.00021, 0.00616]
+          "radius": 0.0161
+        - "center": [-0.00011, 0.00061, 0.05212]
+          "radius": 0.01598
+      right_hand_ring_link2:
+        - "center": [0.00229, 7e-05, 0.03094]
+          "radius": 0.01249
+        - "center": [-0.00115, 0.0, 0.00143]
+          "radius": 0.01267
+        - "center": [0.00011, -5e-05, 0.01516]
+          "radius": 0.01255
+      right_hand_pinky_link1:
+        - "center": [0.00138, -0.00037, 0.02939]
+          "radius": 0.01609
+        - "center": [-0.00057, 0.00021, 0.00616]
+          "radius": 0.0161
+        - "center": [-0.00011, 0.00061, 0.05212]
+          "radius": 0.01598
+      right_hand_pinky_link2:
+        - "center": [0.00229, 7e-05, 0.03094]
+          "radius": 0.01249
+        - "center": [-0.00115, 0.0, 0.00143]
+          "radius": 0.01267
+        - "center": [0.00011, -5e-05, 0.01516]
+          "radius": 0.01255
+
+    collision_sphere_buffer: 0.0
+    extra_collision_spheres: {}
+
+    # Adjacency in the kinematic chain, the finger chains, the palm/proximal
+    # junctions, and every pair that overlaps at the home pose -- see
+    # planner/tools/validate_rb5_curobo.py, which re-checks this and fails if a
+    # non-ignored pair is in contact at home.
+    self_collision_ignore: {
+      'link1': ['link2', 'link3'],
+      'link2': ['link3'],
+      'link3': ['link4', 'link5', 'link6', 'tcp'],
+      'link4': ['link5', 'link6', 'tcp', 'right_hand_link'],
+      'link5': ['link6', 'tcp', 'right_hand_link'],
+      'link6': ['tcp', 'right_hand_link'],
+      'tcp': ['right_hand_link'],
+      'right_hand_link': ['right_hand_thumb_bend_link', 'right_hand_thumb_rota_link1', 'right_hand_index_bend_link', 'right_hand_index_rota_link1', 'right_hand_mid_link1', 'right_hand_ring_link1', 'right_hand_pinky_link1'],
+      'right_hand_thumb_bend_link': ['right_hand_thumb_rota_link1', 'right_hand_thumb_rota_link2'],
+      'right_hand_thumb_rota_link1': ['right_hand_thumb_rota_link2'],
+      'right_hand_index_bend_link': ['right_hand_index_rota_link1', 'right_hand_index_rota_link2', 'right_hand_mid_link1', 'right_hand_mid_link2'],
+      'right_hand_index_rota_link1': ['right_hand_index_rota_link2', 'right_hand_mid_link1', 'right_hand_mid_link2'],
+      'right_hand_mid_link1': ['right_hand_mid_link2', 'right_hand_ring_link1', 'right_hand_ring_link2'],
+      'right_hand_ring_link1': ['right_hand_ring_link2', 'right_hand_pinky_link1', 'right_hand_pinky_link2'],
+      'right_hand_pinky_link1': ['right_hand_pinky_link2'],
+      'right_hand_index_rota_link2': ['right_hand_mid_link1', 'right_hand_mid_link2'],
+      'right_hand_mid_link2': ['right_hand_ring_link1', 'right_hand_ring_link2'],
+      'right_hand_ring_link2': ['right_hand_pinky_link1', 'right_hand_pinky_link2'],
+    }
+
+    self_collision_buffer: {
+      'link1': 0.0, 'link2': 0.0, 'link3': 0.0,
+      'link4': 0.0, 'link5': 0.0, 'link6': 0.0,
+      'tcp': 0.0,
+      'right_hand_link': 0.0,
+      'right_hand_thumb_bend_link': 0.0,
+      'right_hand_thumb_rota_link1': 0.0,
+      'right_hand_thumb_rota_link2': 0.0,
+      'right_hand_index_bend_link': 0.0,
+      'right_hand_index_rota_link1': 0.0,
+      'right_hand_index_rota_link2': 0.0,
+      'right_hand_mid_link1': 0.0,
+      'right_hand_mid_link2': 0.0,
+      'right_hand_ring_link1': 0.0,
+      'right_hand_ring_link2': 0.0,
+      'right_hand_pinky_link1': 0.0,
+      'right_hand_pinky_link2': 0.0,
+    }
+
+    use_global_cumul: True
+    # Left null on purpose: cuRobo must never need a mesh file at runtime. The
+    # meshes referenced by the URDF live outside the repo and are only read by
+    # planner/tools/gen_spheres.py.
+    mesh_link_names: null
+    # The 12 hand joints are locked at the home pose by the consumer (IK / motion
+    # gen) rather than here, so this one file can also serve as the full-18-DoF
+    # RobotWorld config.
+    lock_joints: {}
+
+    cspace:
+      joint_names: ['base', 'shoulder', 'elbow', 'wrist1', 'wrist2', 'wrist3', 'right_hand_thumb_bend_joint', 'right_hand_thumb_rota_joint1', 'right_hand_thumb_rota_joint2', 'right_hand_index_bend_joint', 'right_hand_index_joint1', 'right_hand_index_joint2', 'right_hand_mid_joint1', 'right_hand_mid_joint2', 'right_hand_ring_joint1', 'right_hand_ring_joint2', 'right_hand_pinky_joint1', 'right_hand_pinky_joint2']
+      # arm: deg2rad([126.75, -14.83, -108.57, -56.52, 126.67, 0])
+      # hand: 20 deg everywhere except right_hand_index_bend_joint at 5 deg
+      retract_config: [2.2122048269, -0.2588323281, -1.8949039689, -0.9864600932, 2.2108085635, 0.0,   0.3490658504, 0.3490658504, 0.3490658504,   0.0872664626, 0.3490658504, 0.3490658504,   0.3490658504, 0.3490658504,   0.3490658504, 0.3490658504,   0.3490658504, 0.3490658504]
+      null_space_weight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0,   1.0, 1.0, 1.0,   1.0, 1.0, 1.0,   1.0, 1.0,   1.0, 1.0,   1.0, 1.0]
+      cspace_distance_weight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0,   1.0, 1.0, 1.0,   1.0, 1.0, 1.0,   1.0, 1.0,   1.0, 1.0,   1.0, 1.0]
+      max_jerk: 500.0
+      max_acceleration: 12.0
+      position_limit_clip: 0.1

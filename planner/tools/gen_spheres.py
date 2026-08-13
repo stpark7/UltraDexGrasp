@@ -29,8 +29,12 @@ Reported per link:
              reference config in asset/ur5e_with_xhand_urdf_offset_sim2real is in
              the same range.
 
+The fitted spheres are written to asset/curobo_rb5/collision_spheres.gen.yml and,
+unless --no-update-yaml is passed, spliced into the ``collision_spheres:`` block of
+asset/curobo_rb5/rb5_xhand_right.yml in place.
+
 Usage:
-    conda run -n bodex python planner/tools/gen_spheres.py [-o OUT.yml]
+    conda run -n bodex python planner/tools/gen_spheres.py [-o OUT.yml] [--no-update-yaml]
 """
 
 from __future__ import annotations
@@ -48,9 +52,15 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 URDF_PATH = os.path.join(REPO, "asset", "curobo_rb5", "rb_xhand_right_arm.urdf")
 MESH_ROOT = "/home/lee/sangtae/sanjaboo/rb_xhand_data_gen/assets/rb5_xhand_dual/rb_xhand"
 DEFAULT_OUT = os.path.join(REPO, "asset", "curobo_rb5", "collision_spheres.gen.yml")
+ROBOT_YML = os.path.join(REPO, "asset", "curobo_rb5", "rb5_xhand_right.yml")
 
+# The root link `base` (the pedestal column) and `link0` (the arm's mount seat at
+# z = 0.845) are deliberately absent. Both are static links embedded in the
+# workbench volume: the planner's world model carries a table cuboid whose top is
+# at z = 0.845, so any sphere on them permanently penetrates that cuboid and every
+# MotionGen plan starts infeasible. Neither link can move relative to the table, so
+# world and self collision for them carry no information here.
 LINK_SPEC: List[Tuple[str, int]] = [
-    ("link0", 8),
     ("link1", 8),
     ("link2", 8),
     ("link3", 8),
@@ -76,17 +86,10 @@ LINK_SPEC: List[Tuple[str, int]] = [
 FINGER_PREFIXES = ("right_hand_thumb", "right_hand_index", "right_hand_mid",
                    "right_hand_ring", "right_hand_pinky")
 
-# The root link `base` carries no geometry in the URDF. The pedestal the arm is
-# bolted to is modelled in the scene as mount_prop.urdf, whose main collision
-# primitive is box(0.448, 0.448, 0.845) centred at (0, 0, 0.4225) in this frame.
-# These three spheres are that box's inscribed-cylinder approximation.
-MANUAL_SPHERES: Dict[str, List[Dict]] = {
-    "base": [
-        {"center": [0.0, 0.0, 0.14], "radius": 0.224},
-        {"center": [0.0, 0.0, 0.42], "radius": 0.224},
-        {"center": [0.0, 0.0, 0.70], "radius": 0.224},
-    ],
-}
+# Hand-authored spheres for links with no usable mesh. Empty: the only such link
+# was the geometry-less root `base`, and the pedestal it stands for is excluded
+# (see LINK_SPEC above).
+MANUAL_SPHERES: Dict[str, List[Dict]] = {}
 
 
 def _kmeans(X: np.ndarray, k: int, iters: int = 200, seed: int = 0) -> np.ndarray:
@@ -149,8 +152,7 @@ def _occupancy(mesh: trimesh.Trimesh) -> Tuple[np.ndarray, float]:
 def fit_spheres(mesh: trimesh.Trimesh, k: int, seeds: int = 6
                 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
     """Fit `k` spheres, keeping the seed whose spheres bulge least past the mesh."""
-    np.random.seed(0)
-    surf, _ = trimesh.sample.sample_surface(mesh, 30000)
+    surf, _ = trimesh.sample.sample_surface(mesh, 30000, seed=0)
     surf = np.vstack([surf, mesh.vertices])
     solid, pitch = _occupancy(mesh)
     tree = cKDTree(solid)
@@ -210,9 +212,24 @@ def link_geometry(urdf: yourdfpy.URDF, link_name: str) -> trimesh.Trimesh:
     return trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
+def splice_into_robot_yaml(sphere_lines: List[str], path: str = ROBOT_YML) -> None:
+    """Replace the `collision_spheres:` block of the robot YAML with `sphere_lines`."""
+    lines = open(path).read().splitlines()
+    start = next(i for i, l in enumerate(lines) if l.strip() == "collision_spheres:")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip()
+                                or len(lines[end]) - len(lines[end].lstrip()) > indent):
+        end += 1
+    block = [" " * indent + l for l in sphere_lines] + [""]
+    open(path, "w").write("\n".join(lines[:start] + block + lines[end:]) + "\n")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--out", default=DEFAULT_OUT)
+    ap.add_argument("--no-update-yaml", action="store_true",
+                    help=f"only write the fragment; leave {ROBOT_YML} alone")
     args = ap.parse_args()
 
     urdf = yourdfpy.URDF.load(URDF_PATH, load_meshes=False, build_scene_graph=False,
@@ -247,6 +264,8 @@ def main() -> None:
             lines.append(f'      "radius": {s["radius"]}')
     with open(args.out, "w") as f:
         f.write("\n".join(lines) + "\n")
+    if not args.no_update_yaml:
+        splice_into_robot_yaml(lines[1:])
 
     total = sum(len(v) for v in out.values())
     print(f"{'link':34s} {'n':>3s} {'residual[m]':>12s} {'protrusion[m]':>14s}  status")
@@ -254,6 +273,8 @@ def main() -> None:
         print(f"{name:34s} {n:3d} {residual:12.5f} {protrusion:14.5f}  {status}")
     print(f"\ntotal spheres: {total}")
     print(f"wrote {args.out}")
+    if not args.no_update_yaml:
+        print(f"spliced collision_spheres into {ROBOT_YML}")
 
 
 if __name__ == "__main__":
