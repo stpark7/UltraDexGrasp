@@ -64,7 +64,7 @@ def main():
 
     # G4 물체 정착
     obj_root = config['objects']['root']
-    code = config['objects']['codes'][0]
+    code = config['objects']['warmup_code']
     scale = config['objects']['scale_preferred']
     obj_dir = os.path.join(obj_root, code)
     poses = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_pose.json')))

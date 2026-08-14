@@ -39,8 +39,11 @@ pickplace:
 
 objects:
   root: 'asset/object_mesh/BODex/DGN_2k/processed_data'
-  # 카테고리 다양성을 고려해 고른 10개 (driver가 tabletop_pose/scale 메타로 자세·스케일 확정)
-  codes:
+  # 오브젝트 배치는 codes_* 키로 구분한다. driver --object-set <이름> 으로 선택
+  # (기본 batch1). 어느 배치든 driver가 tabletop_pose/scale 메타로 자세·스케일 확정.
+  #
+  # batch1 — 카테고리 다양성을 고려해 고른 10개. run `full_10obj_v2` 에서 10/10 성공.
+  codes_batch1:
     - core_bottle_1071fa4cddb2da2fc8724d5673a063a6
     - core_can_10c9a321485711a88051229d056d81db
     - core_mug_128ecbc10df5b05d96eaf1340564a4de
@@ -51,7 +54,34 @@ objects:
     - sem_Book_20dec770602a8ac2331999dc8823fe0d
     - ddg_ycb_010_potted_meat_can
     - ddg_ycb_003_cracker_box
+  # batch2 — batch1 과 겹치지 않는 20개 카테고리에서 1개씩. 선정 필터(scratch 스크립트):
+  # scale 0.08 이 tabletop_scale 범위 안(클램핑 불필요) + 안착 자세에서 파지폭 3~9 cm +
+  # 높이 <= 16 cm. 실물 스캔 데이터셋(bigbird/kit/mujoco/ycb) 우선.
+  codes_batch2:
+    - ddg_bigbird_advil_liqui_gels
+    - ddg_kit_CoffeeBox
+    - mujoco_Cole_Hardware_Mug_Classic_Blue
+    - mujoco_Crayola_Washable_Sidewalk_Chalk_16_pack
+    - mujoco_Perricone_MD_Nutritive_Cleanser
+    - mujoco_Olive_Kids_Birdie_Lunch_Box
+    - mujoco_Office_Depot_Canon_PG21XL_Remanufactured_Ink_Cartridge_Black
+    - sem_SodaCan_744a65dd5c5fec90289ae987a66e0b37
+    - sem_PillBottle_11a0f60b9baaaf59968608843530f3d7
+    - sem_MilkCarton_357348cf087fb03898feb9a919eb17de
+    - sem_TissueBox_13a913b33fb29f7741f9f28bc4fa9522
+    - sem_ToiletPaper_815e3a43c8a7ad634c5341ee07f41676
+    - sem_FoodItem_2ddf6075c2e4fe46b5de9f9c43608e2e
+    - sem_DrinkingUtensil_1ea9ea99ac8ed233bf355ac8109b9988
+    - sem_Vase_3dfde41f48617120c7d17f1ea7477fc2
+    - sem_Battery_630dd3e061ddbb38592b368dd25aa8a7
+    - sem_Candle_c29ceb4f2711534d9cbae40750f203a6
+    - sem_Detergent_eded10bf44a2571a911cff0cb398f845
+    - sem_LightBulb_9bc4b599b49a85f4cb1aec8410bf4988
+    - sem_TapeDispenser_cd4b3d3c0882d34c55fa258228485acf
   scale_preferred: 0.08
+  # 대표 오브젝트 1개 — BODex 워밍업(planner)과 브링업 게이트 G4(executor) 전용.
+  # 배치 목록과 무관하게 고정이어야 게이트 결과가 배치 교체에 흔들리지 않는다.
+  warmup_code: core_can_10c9a321485711a88051229d056d81db
 
 run:
   out_dir: 'outputs/pickplace'

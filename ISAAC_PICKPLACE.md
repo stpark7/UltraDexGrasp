@@ -22,12 +22,24 @@ rb_xhand_data_gen과 동일한 이유). 통신은 `{run_dir}/rpc/`의 JSON 파�
 
 ```bash
 cd /home/lee/sangtae/sanjaboo/UltraDexGrasp
-python3 driver.py                        # config/pickplace.yaml의 10개 오브젝트 전체
-python3 driver.py --objects core_can_10c9a321485711a88051229d056d81db   # 일부만
+python3 driver.py                              # batch1(10개) — 기본값
+python3 driver.py --object-set batch2          # batch2(20개)
+python3 driver.py --objects core_can_10c9a321485711a88051229d056d81db   # 임의 목록
 ```
 
-산출물: `outputs/pickplace/<run_name>/<object>/epNN/{plan.npz, demo_*_{True|False}.mp4,
+오브젝트 배치는 `config/pickplace.yaml`의 `objects.codes_<이름>` 키로 관리하고
+`--object-set <이름>`으로 고른다(기본 `batch1`). BODex 워밍업과 브링업 게이트 G4가 쓰는
+대표 오브젝트는 배치와 분리된 `objects.warmup_code` — 배치를 바꿔도 게이트 결과는 불변.
+
+산출물: `outputs/pickplace/<run_name>/<object>/epNN/{plan.npz, demo_*_True.mp4,
 trace.npz, meta.json}` + `summary.json`.
+
+**성공 에피소드만 `<object>/epNN/` 에 남는다.** 실패 에피소드는 산출물 전체(영상 포함)가
+`<run_name>/failed/<object>/epNN/` 으로 이동한다 — 디버깅용으로 보존하되 데이터 글롭에는
+섞이지 않게. 따라서 학습 데이터는 `outputs/pickplace/<run_name>/*/ep*/demo_*.mp4` 로
+바로 뽑을 수 있고, `failed/` 는 한 단계 더 깊어 이 글롭에 걸리지 않는다.
+실패 사유는 `summary.json`의 `results` 와 각 `meta.json`의 `result` 필드
+(`plan_failed:<stage>` / `exec_failed` / `reset_failed`) 참조.
 
 사전 게이트(선택):
 ```bash
@@ -83,18 +95,46 @@ conda run -n bodex python planner/tools/validate_rb5_curobo.py  # VALIDATE_RB5 R
   (수정 없음 — 런타임 세션 레이어에서만 조정). 대형 USD는 gitignore.
 - cuRobo: `asset/curobo_rb5/` (SNU `rb_xhand_right_arm.urdf` 사본 + 자동 생성 스피어 +
   robot cfg YAML; 생성기는 `planner/tools/gen_spheres.py`).
-- 물체: `asset/object_mesh/BODex/DGN_2k/processed_data` (2397개), 10개 선정은
-  `config/pickplace.yaml`의 `objects.codes`. 안정 자세/스케일은 각 오브젝트의
-  `info/tabletop_{pose,scale}.json` 사용.
+- 물체: `asset/object_mesh/BODex/DGN_2k/processed_data` (2397개), 선정 목록은
+  `config/pickplace.yaml`의 `objects.codes_batch1`(10개) / `codes_batch2`(20개).
+  안정 자세/스케일은 각 오브젝트의 `info/tabletop_{pose,scale}.json` 사용.
+  batch2 선정 필터: `scale_preferred`(0.08)가 `tabletop_scale` 범위 안이라 클램핑이
+  필요 없고, 선택된 안정 자세로 회전시킨 메시의 파지폭(수평 최소 변)이 3–9 cm,
+  높이 ≤ 16 cm — 이 조건을 만족하는 1169개 중 batch1과 겹치지 않는 20개 카테고리에서
+  1개씩(실물 스캔 계열 bigbird/kit/mujoco 우선).
 
-## 결과 (2026-08-14, run `full_10obj_v2`, seed 7)
+## 결과 — batch1 (2026-08-14, run `full_10obj_v2`, seed 7)
 
 **10/10 오브젝트 성공** — bottle, can, mug, bowl, jar, cereal box, sugar box, book,
 potted meat can, cracker box 각각 성공 에피소드 1개 이상 확보 (place 오차 0.7–2.8 cm,
 에피소드당 11 s / 220스텝 내외). 총 22 에피소드 시도(성공 10, 파지 슬립·조기 접촉 8,
 계획 불가 4). 산출물: `outputs/pickplace/full_10obj_v2/` (오브젝트별
 `demo_*_True.mp4` + `plan.npz`(20 Hz 관절 궤적, 스테이지 경계) + `trace.npz`(실행 중
-qpos/물체 자세) + `meta.json`(파지 랭크·정착 자세·성공 판정)).
+qpos/물체 자세) + `meta.json`(파지 랭크·정착 자세·성공 판정)). 실패 12 에피소드는
+`full_10obj_v2/failed/` 아래로 분리 보관.
+
+실패 12건의 내역: `plan_failed` 5건은 cuRobo가 후보 83–86개 전부에서 궤적을 못 찾은
+경우로 영상이 없다(실행 자체를 안 함). `exec_failed` 7건 중 5건은 stage 0/1에서
+`check_object_moved`(1 cm / 10°)에 걸려 49–59스텝 만에 중단된 조기 접촉 — 영상이
+2.5–3 s 로 짧고 "잡다 마는" 것처럼 보이는 게 정상이다. 나머지 2건(sem_Book)은
+207–208스텝 완주했지만 물체가 0.7 cm 이하로만 떠 파지 슬립으로 판정됐다.
+
+## 결과 — batch2 (2026-08-14, run `batch2_20obj`, seed 11)
+
+**20/20 오브젝트 성공** — batch1과 겹치지 않는 20개 카테고리(`codes_batch2`) 각각
+성공 에피소드 1개. place 오차 0.5–8.2 cm(평균 3.0 cm), 에피소드당 11.4 s / 207–209스텝.
+총 34 에피소드 시도(성공 20, `exec_failed` 11, `plan_failed` 3). 파이프라인/설정은
+batch1과 동일 — 오브젝트 목록만 교체했고 코드 수정 없이 통과했다.
+
+13개 오브젝트는 ep00 한 번에 성공했고, 나머지 7개가 재시도를 썼다(최대는 sem_Candle의
+ep04). 성공 파지의 `grasp_rank`는 0–4, 필터 생존 후보는 66–95개. 성공 20건 중
+scale 0.06 폴백(ep3+)으로 넘어간 것은 sem_Candle 1건뿐이고 나머지는 0.08이다.
+
+실패 14건은 batch1과 같은 성격이다: `plan_failed` 3건은 cuRobo가 후보 전부에서 궤적을
+못 찾은 경우(s0_approach 1, s3_lift 2)로 영상이 없다. `exec_failed` 11건 중 8건은
+`moved_early`(파지 전 물체 접촉), 3건은 완주 후 파지 슬립·place 오차 초과다.
+
+## 1차 batch1 실행에서 잡은 실패 패턴
 
 1차 실행(성공 2/10)에서 잡은 실패 패턴: ① grasp/lower/retreat 목표에서 잠긴 손가락이
 테이블 활성거리(1 cm) 안 → 해당 스테이지 빈 월드(원본 관행), ② 원통 물체 정착 지터

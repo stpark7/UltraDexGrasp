@@ -4,16 +4,20 @@
 에피소드 루프를 돌린다. 오브젝트당 최대 episodes_per_object 시도, 성공
 successes_per_object개 달성 시 다음 오브젝트로.
 
-실행: python3 driver.py            (아무 env — stdlib + yaml/numpy 불요)
+실행: python3 driver.py                       (아무 env — stdlib + yaml/numpy 불요)
+      python3 driver.py --object-set batch2   (config의 objects.codes_batch2 실행)
       python3 driver.py --objects core_can_10c9...   (부분 실행)
-산출: {out_dir}/{run_name}/{object}/ep{N}/ {plan.npz, demo_*.mp4, trace.npz, meta.json}
+산출: {out_dir}/{run_name}/{object}/ep{N}/ {plan.npz, demo_*_True.mp4, trace.npz, meta.json}
+      {out_dir}/{run_name}/failed/{object}/ep{N}/   (실패 에피소드 산출물 전체)
       {out_dir}/{run_name}/summary.json
+성공 에피소드만 {object}/ 아래 남으므로 학습 데이터는 failed/ 만 제외하면 된다.
 """
 import argparse
 import json
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -96,6 +100,27 @@ def quat_mul_wxyz(q1, q2):
             w1*z2 + x1*y2 - y1*x2 + z1*w2]
 
 
+def finalize_episode(ep_dir, failed_root, code, ep, meta):
+    """meta.json 기록 + 실패면 에피소드 디렉터리를 통째로 failed/ 아래로 이동.
+
+    성공(result == 'success')만 {run}/{object}/ep{N}/ 에 남는다. 이동 시 meta 안의
+    절대 plan_path도 새 위치로 고쳐 쓴다(옮긴 뒤에도 npz를 바로 열 수 있도록).
+    """
+    if meta.get('result') == 'success':
+        write_json_atomic(os.path.join(ep_dir, 'meta.json'), meta)
+        return ep_dir
+    dst = os.path.join(failed_root, code, f'ep{ep:02d}')
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    os.replace(ep_dir, dst)
+    plan = meta.get('plan')
+    if isinstance(plan, dict) and plan.get('plan_path'):
+        plan['plan_path'] = os.path.join(dst, os.path.basename(plan['plan_path']))
+    write_json_atomic(os.path.join(dst, 'meta.json'), meta)
+    return dst
+
+
 def choose_scale_and_pose(obj_dir, preferred_scale, rng):
     poses = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_pose.json')))
     scales = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_scale.json')))
@@ -116,12 +141,14 @@ def main():
     parser.add_argument('--config', default='config/pickplace.yaml')
     parser.add_argument('--run-name', default=time.strftime('run_%m%d_%H%M'))
     parser.add_argument('--objects', nargs='*', default=None)
+    parser.add_argument('--object-set', default='batch1',
+                        help="config objects.codes_<name> 중 실행할 배치 (기본 batch1)")
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
 
     config = load_config(args.config)
     rng = random.Random(args.seed)
-    codes = args.objects if args.objects else config['objects']['codes']
+    codes = args.objects if args.objects else config['objects'][f'codes_{args.object_set}']
     obj_root = os.path.join(REPO, config['objects']['root'])
     run_dir = os.path.join(REPO, config['run']['out_dir'], args.run_name)
     rpc_dir = os.path.join(run_dir, 'rpc')
@@ -142,7 +169,9 @@ def main():
     ws = config['pickplace']['pick_workspace']
     place_xy = config['pickplace']['place_xy']
     table_h = config['sim']['table_height']
-    summary = {'objects': {}, 'config_place_xy': place_xy}
+    failed_root = os.path.join(run_dir, 'failed')
+    summary = {'objects': {}, 'config_place_xy': place_xy,
+               'object_set': 'custom' if args.objects else args.object_set, 'seed': args.seed}
 
     try:
         for code in codes:
@@ -170,7 +199,7 @@ def main():
                 meta['reset'] = r
                 if not r.get('ok') or not r.get('settled'):
                     meta['result'] = 'reset_failed'
-                    write_json_atomic(os.path.join(ep_dir, 'meta.json'), meta)
+                    finalize_episode(ep_dir, failed_root, code, ep, meta)
                     results.append(meta)
                     continue
 
@@ -190,7 +219,7 @@ def main():
                 if not p.get('ok'):
                     meta['result'] = f"plan_failed:{p.get('reason')}"
                     print(f'  plan failed: {p.get("reason")}')
-                    write_json_atomic(os.path.join(ep_dir, 'meta.json'), meta)
+                    finalize_episode(ep_dir, failed_root, code, ep, meta)
                     results.append(meta)
                     continue
 
@@ -203,7 +232,7 @@ def main():
                 meta['result'] = 'success' if ok else 'exec_failed'
                 if os.path.exists(video_tmp):
                     os.replace(video_tmp, os.path.join(ep_dir, f'demo_{code}_ep{ep}_{bool(ok)}.mp4'))
-                write_json_atomic(os.path.join(ep_dir, 'meta.json'), meta)
+                finalize_episode(ep_dir, failed_root, code, ep, meta)
                 results.append(meta)
                 print(f'  result={meta["result"]} lifted={e.get("lifted")} placed={e.get("placed")} '
                       f'moved_early={e.get("moved_early")} place_err={e.get("place_err_xy")}')
@@ -211,6 +240,12 @@ def main():
                     successes += 1
                     if successes >= config['run']['successes_per_object']:
                         break
+            if not successes:
+                # 전 에피소드 실패 → obj_out 이 비어 있음(전부 failed/ 로 이동)
+                try:
+                    os.rmdir(obj_out)
+                except OSError:
+                    pass
             summary['objects'][code] = {
                 'episodes': len(results), 'successes': successes,
                 'results': [m.get('result') for m in results],

@@ -72,7 +72,7 @@ class PickPlacePlanner:
                                                   num_grasp=pcfg['num_grasp'])
         # SAPIEN 순서 퍼뮤테이션 무력화 → 출력 손 q를 BODex(=XHAND default) 순서로 유지
         self.grasp_synthesizer.bodex_2_sim_q_idx = list(range(12))
-        warm_obj = os.path.join(repo_root, config['objects']['root'], config['objects']['codes'][0])
+        warm_obj = os.path.join(repo_root, config['objects']['root'], config['objects']['warmup_code'])
         self.grasp_synthesizer.synthesize_grasp(warm_obj, [0, 0, 0, 1, 0, 0, 0], 1.0)
 
         # --- cuRobo ---
