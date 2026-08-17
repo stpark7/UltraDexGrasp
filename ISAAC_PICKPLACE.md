@@ -31,15 +31,34 @@ python3 driver.py --objects core_can_10c9a321485711a88051229d056d81db   # 임의
 `--object-set <이름>`으로 고른다(기본 `batch1`). BODex 워밍업과 브링업 게이트 G4가 쓰는
 대표 오브젝트는 배치와 분리된 `objects.warmup_code` — 배치를 바꿔도 게이트 결과는 불변.
 
-산출물: `outputs/pickplace/<run_name>/<object>/epNN/{plan.npz, demo_*_True.mp4,
-trace.npz, meta.json}` + `summary.json`.
+### 씬 1개 = 파지 여러 개
 
-**성공 에피소드만 `<object>/epNN/` 에 남는다.** 실패 에피소드는 산출물 전체(영상 포함)가
-`<run_name>/failed/<object>/epNN/` 으로 이동한다 — 디버깅용으로 보존하되 데이터 글롭에는
-섞이지 않게. 따라서 학습 데이터는 `outputs/pickplace/<run_name>/*/ep*/demo_*.mp4` 로
+한 에피소드(물체를 한 번 떨어뜨린 씬)에서 플래너는 **서로 다른 파지를 최대
+`planner.num_plans`(기본 10)개** 계획하고, 드라이버는 그것을 전부 실행해 각각을 독립
+데모로 저장한다. 파지·궤적 다양성이 목적이므로 "첫 성공에서 멈추기"는 하지 않는다.
+
+- 후보 선별: EE와의 SE(3) 거리로 정렬 → **중복 제거**(이미 뽑은 파지와 위치
+  `grasp_min_sep_pos`(2 cm) 미만 **그리고** 회전 `grasp_min_sep_rot_deg`(20°) 미만이면
+  같은 파지로 보고 버림) → 앞에서부터 최대 `max_candidates_try`(20)개를 계획 시도해
+  성공한 것 10개를 채운다. 필터를 끄려면 두 임계를 0으로.
+- 2번째 이후 파지는 실행 전에 executor `reset`으로 물체를 **계획 당시 자세**로 되돌린다
+  (직전 실행이 물체를 place 위치로 옮겨놨기 때문). 복구 오차가
+  `reset_drift_tol_pos`(5 mm) / `reset_drift_tol_rot_deg`(5°)를 넘으면 계획의 전제가
+  깨진 것이므로 그 파지는 실행하지 않고 `reset_drift`로 기록한다.
+- `run.successes_per_object`는 **성공 데모(파지) 누적 수**다(기본 10). 한 에피소드에서
+  10개를 다 채우면 그 오브젝트는 에피소드 1회로 끝나고, 모자라면 다음 씬에서 더 채운다.
+
+산출물: `outputs/pickplace/<run_name>/<object>/epNN/meta.json` (씬 단위 메타) +
+`.../epNN/gKK/{plan.npz, demo_*_True.mp4, trace.npz, meta.json}` (파지 단위) +
+`summary.json`.
+
+**성공 데모만 `<object>/epNN/gKK/` 에 남는다.** 실패한 파지는 산출물 전체(영상 포함)가
+`<run_name>/failed/<object>/epNN/gKK/` 로 이동한다 — 디버깅용으로 보존하되 데이터 글롭에는
+섞이지 않게. 따라서 학습 데이터는 `outputs/pickplace/<run_name>/*/ep*/g*/demo_*.mp4` 로
 바로 뽑을 수 있고, `failed/` 는 한 단계 더 깊어 이 글롭에 걸리지 않는다.
-실패 사유는 `summary.json`의 `results` 와 각 `meta.json`의 `result` 필드
-(`plan_failed:<stage>` / `exec_failed` / `reset_failed`) 참조.
+실패 사유는 `summary.json`의 `grasp_results` 와 각 `meta.json`의 `result` 필드
+(`plan_failed:<stage>` / `exec_failed` / `reset_drift` / `reset_failed`) 참조.
+파지 단위 `meta.json`의 `plan` 에는 그 파지의 랭크·SE(3) 거리·world 파지 포즈가 들어간다.
 
 사전 게이트(선택):
 ```bash
@@ -133,6 +152,27 @@ scale 0.06 폴백(ep3+)으로 넘어간 것은 sem_Candle 1건뿐이고 나머�
 실패 14건은 batch1과 같은 성격이다: `plan_failed` 3건은 cuRobo가 후보 전부에서 궤적을
 못 찾은 경우(s0_approach 1, s3_lift 2)로 영상이 없다. `exec_failed` 11건 중 8건은
 `moved_early`(파지 전 물체 접촉), 3건은 완주 후 파지 슬립·place 오차 초과다.
+
+## 결과 — batch2 파지 10개/씬 (2026-08-16, run `batch2_top10`, seed 11)
+
+씬당 파지 1개 → **최대 10개**로 바꾼 뒤의 첫 전체 실행. 오브젝트 목록·시드는
+`batch2_20obj`와 동일(같은 스폰 자세 재현)하고 코드/설정만 바뀌었다.
+
+**20/20 오브젝트 성공, 성공 데모 297개** (시도 352, 84.4%). 36 에피소드, 약 3.5시간.
+오브젝트당 성공 10–19개(중앙값 15) — 기존 실행의 오브젝트당 1개 대비 15배.
+place 오차 중앙값 1.8 cm(0.5–7.0), 파지당 사이클 ~29 s, 씬당 계획 ~11 s.
+
+- 계획: 36 에피소드 중 31개가 10개를 다 채웠다(나머지도 8–9개). 후보 81–95개 →
+  다양성 선별 20개 → 중앙값 12회 시도로 10개 확보. **`plan_failed` 0건** — 예전엔
+  상위 5개 안에서 못 찾으면 에피소드를 통째로 버려 3건이 났는데, 이제 선별 목록을
+  끝까지 훑어 성공분만 모으므로 이 실패 모드가 사라졌다.
+- 자세 복구: `reset_drift` **0건**, 복구 오차 전 구간 `[0.0, 0.0]`. 이미 정착한 자세로
+  다시 스폰하므로 물리가 그대로 재현된다 — 2번째 이후 파지도 계획 전제가 유지된다.
+- 다양성: 씬 내 파지 쌍 1114개의 위치 차이 중앙값 8.0 cm(최소 0.62), 회전 중앙값
+  37°(최소 3.1°), 필터 위반 쌍 0. 파지 시점 팔 관절은 쌍별 최대관절 차이 중앙값 100°대로
+  궤적 자체가 다르다.
+- 실패 55건은 전부 `exec_failed`: `moved_early` 33, 파지 슬립 11, place 오차 초과 11.
+  다양한 파지를 다 실행하니 아슬아슬한 것도 섞이며, 전부 `failed/` 아래로 분리된다.
 
 ## 1차 batch1 실행에서 잡은 실패 패턴
 

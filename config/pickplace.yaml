@@ -22,7 +22,12 @@ planner:
   curobo_robot_config: 'curobo_rb5/rb5_xhand_right.yml'   # asset_path 기준 상대경로
   bodex_wrist_offset: 'curobo_rb5/bodex_wrist_offset.json'
   num_grasp: 100
-  max_candidates_try: 5
+  num_plans: 10                  # 씬 하나당 저장할 파지/궤적 수 (성공한 것만 카운트)
+  max_candidates_try: 20         # 다양성 선별 목록 길이 = 계획 시도 상한
+  # 중복 파지 제거: 이미 뽑은 파지와 위치·회전이 둘 다 이 이내면 같은 파지로 보고 버린다
+  grasp_min_sep_pos: 0.02        # m
+  grasp_min_sep_rot_deg: 20.0
+  plan_time_budget: 900          # s. 이 시간을 넘기면 남은 후보를 포기하고 지금까지의 플랜 반환
   pregrasp_distance: 0.1
   # 손 프레임(구 BODex base 프레임) 접근 방향 — rollout.py hand==1 값
   approach_dir_hand_frame: [-0.25, 0.25, 1.0]
@@ -36,6 +41,10 @@ pickplace:
   place_xy: [0.52, -0.38]
   place_tol_xy: 0.10
   lift_success_thresh: 0.08
+  # 2번째 이후 파지 실행 전, 물체를 계획 당시 자세로 되돌린 뒤 허용하는 오차.
+  # 넘으면 그 파지는 실행하지 않고 reset_drift 로 기록(계획 전제가 깨진 상태라 무의미)
+  reset_drift_tol_pos: 0.005     # m
+  reset_drift_tol_rot_deg: 5.0
 
 objects:
   root: 'asset/object_mesh/BODex/DGN_2k/processed_data'
@@ -85,8 +94,9 @@ objects:
 
 run:
   out_dir: 'outputs/pickplace'
-  episodes_per_object: 5         # 성공 1개 나오면 다음 오브젝트로
-  successes_per_object: 1
+  episodes_per_object: 5         # 한 에피소드 = 씬 1개(= 파지 최대 num_plans개)
+  successes_per_object: 10       # 성공 '데모(파지)' 누적 수 — 도달하면 다음 오브젝트로
   scale_fallback_after: 3        # 이 에피소드부터 scale_fallback 사용 (큰/미끄러운 물체 대응)
   scale_fallback: 0.06
   video_fps: 20
+  plan_timeout: 1500             # s. planner.plan_time_budget + BODex 합성 시간 여유

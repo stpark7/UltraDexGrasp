@@ -1,9 +1,9 @@
 """플래너 end-to-end 스모크 (bodex env, Isaac 불필요).
 
 실제 executor reset 응답(JSON)을 scene으로 사용해 plan()을 1회 돌리고
-NPZ 형상과 스테이지 길이를 출력한다.
+반환된 플랜 전부의 NPZ 형상·스테이지 길이·파지 다양성을 출력한다.
 
-실행: conda run -n bodex python -m planner.tools.smoke_planner <reset_res.json>
+실행: conda run -n bodex python -m planner.tools.smoke_planner <reset_res.json> [object_code]
 판정: 'SMOKE_PLANNER RESULT: PASS' 라인.
 """
 import json
@@ -24,7 +24,8 @@ def main():
     from planner.pickplace_planner import PickPlacePlanner
     planner = PickPlacePlanner(config, repo_root=repo)
 
-    obj_dir = os.path.join(repo, config['objects']['root'], 'core_can_10c9a321485711a88051229d056d81db')
+    code = sys.argv[2] if len(sys.argv) > 2 else config['objects']['warmup_code']
+    obj_dir = os.path.join(repo, config['objects']['root'], code)
     scene = {
         'object_dir': obj_dir,
         'object_scale': 0.08,
@@ -34,18 +35,31 @@ def main():
         'ee_pose_world': r['ee_pose_world'],
         'place_xy': config['pickplace']['place_xy'],
         'table_height': r['table_height'],
-        'plan_path': 'outputs/smoke_plan.npz',
+        'plan_dir': os.path.join(repo, 'outputs', 'smoke_plan'),
     }
+    os.makedirs(scene['plan_dir'], exist_ok=True)
     res = planner.plan(scene)
-    print('plan result:', json.dumps({k: v for k, v in res.items() if k != 'stage_lengths'}))
-    if res.get('ok'):
-        d = np.load('outputs/smoke_plan.npz')
-        print('arm_q', d['arm_q'].shape, 'hand_q', d['hand_q'].shape)
-        print('stage lengths:', res['stage_lengths'])
-        print('arm range check:', np.abs(d['arm_q']).max() < 3.15)
-        print('SMOKE_PLANNER RESULT: PASS')
-    else:
+    print('plan result:', json.dumps({k: v for k, v in res.items() if k != 'plans'}))
+    if not res.get('ok'):
         print('SMOKE_PLANNER RESULT: FAIL', res.get('reason'))
+        return
+
+    ok = True
+    poses = []
+    for pl in res['plans']:
+        d = np.load(pl['plan_path'])
+        in_range = bool(np.abs(d['arm_q']).max() < 3.15)
+        ok &= in_range
+        poses.append(pl['grasp_pose_world'])
+        print(f"  g{res['plans'].index(pl):02d} rank={pl['grasp_rank']} "
+              f"arm_q={d['arm_q'].shape} hand_q={d['hand_q'].shape} "
+              f"range_ok={in_range} stages={pl['stage_lengths']}")
+    if len(poses) > 1:  # 저장된 파지들이 실제로 서로 다른지 (다양성 필터 확인)
+        p = np.array(poses)[:, :3]
+        dmat = np.linalg.norm(p[:, None] - p[None], axis=-1)
+        print('pairwise grasp position dist: min=%.4f max=%.4f'
+              % (dmat[dmat > 0].min(), dmat.max()))
+    print('SMOKE_PLANNER RESULT:', 'PASS' if ok else 'FAIL')
 
 
 if __name__ == '__main__':

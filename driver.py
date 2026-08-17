@@ -1,16 +1,22 @@
 """Pick-and-place 데이터 생성 드라이버.
 
 두 워커(isaac601 executor, bodex planner)를 서브프로세스로 띄우고 파일 RPC로
-에피소드 루프를 돌린다. 오브젝트당 최대 episodes_per_object 시도, 성공
-successes_per_object개 달성 시 다음 오브젝트로.
+에피소드 루프를 돌린다. 한 에피소드(=씬 1개)마다 플래너가 서로 다른 파지를 최대
+planner.num_plans개 계획하고, 드라이버는 그것을 **전부** 실행해 각각 하나의 데모로
+저장한다(파지·궤적 다양성이 목적). 2번째 이후 파지는 실행 전에 물체를 계획 당시
+자세로 되돌린다(executor reset) — 앞선 실행이 물체를 place 위치로 옮겨놨기 때문.
+오브젝트당 최대 episodes_per_object 에피소드, 성공 데모 successes_per_object개
+달성 시 다음 오브젝트로.
 
 실행: python3 driver.py                       (아무 env — stdlib + yaml/numpy 불요)
       python3 driver.py --object-set batch2   (config의 objects.codes_batch2 실행)
       python3 driver.py --objects core_can_10c9...   (부분 실행)
-산출: {out_dir}/{run_name}/{object}/ep{N}/ {plan.npz, demo_*_True.mp4, trace.npz, meta.json}
-      {out_dir}/{run_name}/failed/{object}/ep{N}/   (실패 에피소드 산출물 전체)
+산출: {out_dir}/{run_name}/{object}/ep{N}/meta.json               (씬 단위 메타)
+      {out_dir}/{run_name}/{object}/ep{N}/g{K}/ {plan.npz, demo_*_True.mp4,
+                                                 trace.npz, meta.json}
+      {out_dir}/{run_name}/failed/{object}/ep{N}/[g{K}/]          (실패 산출물 전체)
       {out_dir}/{run_name}/summary.json
-성공 에피소드만 {object}/ 아래 남으므로 학습 데이터는 failed/ 만 제외하면 된다.
+성공 데모만 {object}/ 아래 남으므로 학습 데이터는 failed/ 만 제외하면 된다.
 """
 import argparse
 import json
@@ -100,25 +106,34 @@ def quat_mul_wxyz(q1, q2):
             w1*z2 + x1*y2 - y1*x2 + z1*w2]
 
 
-def finalize_episode(ep_dir, failed_root, code, ep, meta):
-    """meta.json 기록 + 실패면 에피소드 디렉터리를 통째로 failed/ 아래로 이동.
+def finalize_dir(src_dir, failed_dir, meta, keep):
+    """meta.json 기록. keep=False면 산출물을 통째로 failed/ 아래로 옮긴 뒤 거기에 기록.
 
-    성공(result == 'success')만 {run}/{object}/ep{N}/ 에 남는다. 이동 시 meta 안의
-    절대 plan_path도 새 위치로 고쳐 쓴다(옮긴 뒤에도 npz를 바로 열 수 있도록).
+    성공한 것만 {run}/{object}/... 아래 남는다. 디렉터리 자체를 rename 하지 않고 내용물을
+    옮기는 이유: 실패한 파지가 먼저 failed/{object}/ep{N}/g{K}/ 를 만들어 둔 상태에서
+    에피소드 전체를 rename 하면 "디렉터리가 비어있지 않음"으로 깨진다.
     """
-    if meta.get('result') == 'success':
-        write_json_atomic(os.path.join(ep_dir, 'meta.json'), meta)
-        return ep_dir
-    dst = os.path.join(failed_root, code, f'ep{ep:02d}')
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    os.replace(ep_dir, dst)
-    plan = meta.get('plan')
-    if isinstance(plan, dict) and plan.get('plan_path'):
-        plan['plan_path'] = os.path.join(dst, os.path.basename(plan['plan_path']))
-    write_json_atomic(os.path.join(dst, 'meta.json'), meta)
-    return dst
+    if keep:
+        write_json_atomic(os.path.join(src_dir, 'meta.json'), meta)
+        return src_dir
+    os.makedirs(failed_dir, exist_ok=True)
+    for name in os.listdir(src_dir):
+        dst = os.path.join(failed_dir, name)
+        if os.path.isdir(dst):
+            shutil.rmtree(dst)
+        shutil.move(os.path.join(src_dir, name), dst)
+    shutil.rmtree(src_dir, ignore_errors=True)
+    write_json_atomic(os.path.join(failed_dir, 'meta.json'), meta)
+    return failed_dir
+
+
+def pose_drift(a, b):
+    """두 pose(7, wxyz) 사이의 (위치 m, 회전 rad) 차이."""
+    if not a or not b:
+        return None
+    dp = math.sqrt(sum((x - y) ** 2 for x, y in zip(a[:3], b[:3])))
+    dot = min(1.0, abs(sum(x * y for x, y in zip(a[3:7], b[3:7]))))
+    return [round(dp, 6), round(2 * math.acos(dot), 6)]
 
 
 def choose_scale_and_pose(obj_dir, preferred_scale, rng):
@@ -169,6 +184,9 @@ def main():
     ws = config['pickplace']['pick_workspace']
     place_xy = config['pickplace']['place_xy']
     table_h = config['sim']['table_height']
+    tol_pos = config['pickplace'].get('reset_drift_tol_pos', 0.005)
+    tol_rot = config['pickplace'].get('reset_drift_tol_rot_deg', 5.0) * math.pi / 180
+    plan_timeout = config['run'].get('plan_timeout', 1500)
     failed_root = os.path.join(run_dir, 'failed')
     summary = {'objects': {}, 'config_place_xy': place_xy,
                'object_set': 'custom' if args.objects else args.object_set, 'seed': args.seed}
@@ -178,10 +196,11 @@ def main():
             obj_dir = os.path.join(obj_root, code)
             obj_out = os.path.join(run_dir, code)
             os.makedirs(obj_out, exist_ok=True)
-            results = []
+            episodes, grasp_results = [], []
             successes = 0
             for ep in range(config['run']['episodes_per_object']):
                 ep_dir = os.path.join(obj_out, f'ep{ep:02d}')
+                failed_ep_dir = os.path.join(failed_root, code, f'ep{ep:02d}')
                 os.makedirs(ep_dir, exist_ok=True)
                 preferred = config['objects']['scale_preferred']
                 if ep >= config['run'].get('scale_fallback_after', 99):
@@ -190,7 +209,7 @@ def main():
                 x = rng.uniform(*ws['x'])
                 y = rng.uniform(*ws['y'])
                 pos = [x, y, table_h + rest_z + 0.005]
-                meta = {'object': code, 'scale': scale, 'stable_pose_idx': pose_idx,
+                meta = {'object': code, 'episode': ep, 'scale': scale, 'stable_pose_idx': pose_idx,
                         'spawn_pos': pos, 'spawn_quat_wxyz': quat, 'place_xy': place_xy}
                 print(f'[{code} ep{ep}] reset at ({x:.3f},{y:.3f}) scale={scale:.3f}')
 
@@ -199,8 +218,8 @@ def main():
                 meta['reset'] = r
                 if not r.get('ok') or not r.get('settled'):
                     meta['result'] = 'reset_failed'
-                    finalize_episode(ep_dir, failed_root, code, ep, meta)
-                    results.append(meta)
+                    finalize_dir(ep_dir, failed_ep_dir, meta, keep=False)
+                    episodes.append(meta)
                     continue
 
                 scene = {
@@ -212,34 +231,80 @@ def main():
                     'ee_pose_world': r['ee_pose_world'],
                     'place_xy': place_xy,
                     'table_height': r['table_height'],
-                    'plan_path': os.path.join(ep_dir, 'plan.npz'),
+                    'plan_dir': ep_dir,
                 }
-                p = planw.call({'op': 'plan', 'scene': scene}, timeout=900)
-                meta['plan'] = p
+                p = planw.call({'op': 'plan', 'scene': scene}, timeout=plan_timeout)
+                plans = p.get('plans', [])
+                meta['plan'] = {k: v for k, v in p.items() if k != 'plans'}
+                meta['num_plans'] = len(plans)
                 if not p.get('ok'):
                     meta['result'] = f"plan_failed:{p.get('reason')}"
                     print(f'  plan failed: {p.get("reason")}')
-                    finalize_episode(ep_dir, failed_root, code, ep, meta)
-                    results.append(meta)
+                    finalize_dir(ep_dir, failed_ep_dir, meta, keep=False)
+                    episodes.append(meta)
                     continue
+                print(f'  planned {len(plans)} grasps '
+                      f'(cand={p.get("num_candidates")} sel={p.get("num_selected")} '
+                      f'try={p.get("attempts")} {p.get("plan_seconds")}s)')
 
-                video_tmp = os.path.join(ep_dir, 'demo.mp4')
-                e = execw.call({'op': 'execute', 'plan_npz': scene['plan_path'],
-                                'video_path': video_tmp, 'place_xy': place_xy,
-                                'trace_path': os.path.join(ep_dir, 'trace.npz')}, timeout=600)
-                meta['execute'] = e
-                ok = e.get('ok') and e.get('success')
-                meta['result'] = 'success' if ok else 'exec_failed'
-                if os.path.exists(video_tmp):
-                    os.replace(video_tmp, os.path.join(ep_dir, f'demo_{code}_ep{ep}_{bool(ok)}.mp4'))
-                finalize_episode(ep_dir, failed_root, code, ep, meta)
-                results.append(meta)
-                print(f'  result={meta["result"]} lifted={e.get("lifted")} placed={e.get("placed")} '
-                      f'moved_early={e.get("moved_early")} place_err={e.get("place_err_xy")}')
-                if ok:
-                    successes += 1
-                    if successes >= config['run']['successes_per_object']:
-                        break
+                # 계획은 이 자세를 전제로 세워졌다 — 파지마다 여기로 되돌린 뒤 실행
+                plan_pose = r['object_pose_world']
+                ep_meta_results = []
+                for k, pl in enumerate(plans):
+                    g_dir = os.path.join(ep_dir, f'g{k:02d}')
+                    failed_g_dir = os.path.join(failed_ep_dir, f'g{k:02d}')
+                    os.makedirs(g_dir, exist_ok=True)
+                    plan_npz = os.path.join(g_dir, 'plan.npz')
+                    os.replace(pl['plan_path'], plan_npz)
+                    gmeta = {'object': code, 'episode': ep, 'grasp': k, 'scale': scale,
+                             'stable_pose_idx': pose_idx, 'spawn_pos': pos,
+                             'spawn_quat_wxyz': quat, 'place_xy': place_xy,
+                             'object_pose_world': plan_pose, 'T_world_base': r['T_world_base'],
+                             'start_arm_q': r['start_arm_q'], 'plan_file': 'plan.npz',
+                             'plan': {kk: vv for kk, vv in pl.items() if kk != 'plan_path'}}
+
+                    if k > 0:  # 직전 실행이 물체를 place 위치로 옮겨놨다 → 원위치 복구
+                        rr = execw.call({'op': 'reset', 'object_dir': obj_dir, 'scale': scale,
+                                         'position': plan_pose[:3],
+                                         'orientation_wxyz': plan_pose[3:]}, timeout=300)
+                        drift = pose_drift(rr.get('object_pose_world'), plan_pose)
+                        gmeta['reset'] = rr
+                        gmeta['reset_drift'] = drift
+                        if (not rr.get('ok') or not rr.get('settled') or drift is None
+                                or drift[0] > tol_pos or drift[1] > tol_rot):
+                            gmeta['result'] = 'reset_drift'
+                            print(f'  g{k}: reset_drift {drift} — skip')
+                            finalize_dir(g_dir, failed_g_dir, gmeta, keep=False)
+                            ep_meta_results.append(gmeta['result'])
+                            grasp_results.append(gmeta['result'])
+                            continue
+
+                    video_tmp = os.path.join(g_dir, 'demo.mp4')
+                    e = execw.call({'op': 'execute', 'plan_npz': plan_npz,
+                                    'video_path': video_tmp, 'place_xy': place_xy,
+                                    'trace_path': os.path.join(g_dir, 'trace.npz')}, timeout=600)
+                    gmeta['execute'] = e
+                    ok = bool(e.get('ok') and e.get('success'))
+                    gmeta['result'] = 'success' if ok else 'exec_failed'
+                    if os.path.exists(video_tmp):
+                        os.replace(video_tmp,
+                                   os.path.join(g_dir, f'demo_{code}_ep{ep}_g{k}_{ok}.mp4'))
+                    finalize_dir(g_dir, failed_g_dir, gmeta, keep=ok)
+                    ep_meta_results.append(gmeta['result'])
+                    grasp_results.append(gmeta['result'])
+                    print(f'  g{k}: result={gmeta["result"]} lifted={e.get("lifted")} '
+                          f'placed={e.get("placed")} moved_early={e.get("moved_early")} '
+                          f'place_err={e.get("place_err_xy")}')
+                    if ok:
+                        successes += 1
+
+                meta['grasp_results'] = ep_meta_results
+                ep_ok = 'success' in ep_meta_results
+                meta['result'] = 'success' if ep_ok else 'all_grasps_failed'
+                finalize_dir(ep_dir, failed_ep_dir, meta, keep=ep_ok)
+                episodes.append(meta)
+                if successes >= config['run']['successes_per_object']:
+                    break
             if not successes:
                 # 전 에피소드 실패 → obj_out 이 비어 있음(전부 failed/ 로 이동)
                 try:
@@ -247,8 +312,10 @@ def main():
                 except OSError:
                     pass
             summary['objects'][code] = {
-                'episodes': len(results), 'successes': successes,
-                'results': [m.get('result') for m in results],
+                'episodes': len(episodes), 'successes': successes,
+                'demos_attempted': len(grasp_results),
+                'episode_results': [m.get('result') for m in episodes],
+                'grasp_results': grasp_results,
             }
             write_json_atomic(os.path.join(run_dir, 'summary.json'), summary)
     finally:

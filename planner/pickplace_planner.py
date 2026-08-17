@@ -1,7 +1,12 @@
 """BODex + cuRobo pick-and-place 플래너 (bodex conda env 전용, Isaac 비의존).
 
 입력: executor가 준 씬 상태(물체 자세, T_world_base, 시작 관절, EE 포즈)
-출력: 20 Hz 관절 궤적 NPZ (arm 6 + hand 12, 스테이지 경계 포함)
+출력: 씬 하나당 최대 num_plans개의 20 Hz 관절 궤적 NPZ
+      (arm 6 + hand 12, 스테이지 경계 포함, plan_g{K:02d}.npz)
+
+파지 선택: EE와의 SE(3) 거리로 정렬한 뒤 grasp_min_sep_pos/rot 로 중복을 걷어낸
+'다양한' 후보 목록을 만들고, 그 순서대로 계획해 성공한 것을 전부 저장한다
+(하나만 고르지 않는다 — 물체당 파지/궤적 다양성이 목적).
 
 프레임 규약:
 - BODex 출력 = 구 UR5E+XHand URDF의 손 루트 링크('base') world pose (quat wxyz).
@@ -16,6 +21,7 @@
 """
 import json
 import os
+import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
@@ -137,8 +143,12 @@ class PickPlacePlanner:
     def plan(self, scene):
         """scene: dict with keys
         object_dir, object_scale, object_pose_world (7 wxyz), T_world_base (4x4 list),
-        start_arm_q (6), ee_pose_world (7 wxyz), place_xy (2), table_height
-        returns dict {ok, reason?, npz_path?}  (npz는 scene['plan_path']에 저장)
+        start_arm_q (6), ee_pose_world (7 wxyz), place_xy (2), table_height,
+        plan_dir (NPZ 출력 디렉터리; 없으면 plan_path의 상위 디렉터리)
+        returns {ok: True, plans: [{plan_path, grasp_rank, grasp_index, ee_pose_dist,
+                 grasp_pose_world, stage_lengths}, ...], num_candidates, num_selected,
+                 attempts, failures, plan_seconds}  또는 {ok: False, reason, ...}
+        NPZ는 plan_dir/plan_g{K:02d}.npz (K = 성공 순서, 0..num_plans-1).
         """
         torch = self.torch
         from curobo.types.math import Pose
@@ -216,7 +226,7 @@ class PickPlacePlanner:
             return {'ok': False, 'reason': 'grasp_ik_empty'}
         data_all, key_pose_base = data_all[keep], key_pose_base[keep]
 
-        # --- 4) 랭킹 (현재 EE와의 포즈 거리; world frame) ---
+        # --- 4) 랭킹 (현재 EE와의 포즈 거리; world frame) + 다양성 선별 ---
         ee_w = np.array(scene['ee_pose_world'], dtype=float)
         grasp_rhl_w = np.zeros((len(data_all), 7))
         for i in range(len(data_all)):
@@ -225,25 +235,69 @@ class PickPlacePlanner:
         rot_d = np.abs((Rot.from_quat(ee_w[3:], scalar_first=True).inv()
                         * Rot.from_quat(grasp_rhl_w[:, 3:], scalar_first=True)).magnitude())
         order = np.argsort(pos_d + rot_d)
+        selected = self._select_diverse(order, grasp_rhl_w)
 
-        # --- 5) 후보 순회하며 스테이지 계획 ---
-        last_reason = 'no_candidate'
-        for cand_rank, ci in enumerate(order[:pcfg['max_candidates_try']]):
+        # --- 5) 선별 후보를 순회하며 스테이지 계획, 성공분을 전부 저장 ---
+        num_plans = int(pcfg.get('num_plans', 1))
+        budget = float(pcfg.get('plan_time_budget', 0)) or float('inf')
+        plan_dir = scene.get('plan_dir') or os.path.dirname(os.path.abspath(scene['plan_path']))
+        t0 = time.time()
+        plans, failures, attempts = [], {}, 0
+
+        for cand_rank, ci in enumerate(selected):
+            if len(plans) >= num_plans or time.time() - t0 > budget:
+                break
+            attempts += 1
             traj = self._plan_stages(int(ci), data_all, key_pose_base, start_arm_q,
                                      obj_pose_w, scene, world_with_obj, world_table_only,
                                      Pose, JointState, MotionGenPlanConfig, WorldConfig)
-            if traj.get('ok'):
-                traj['grasp_rank'] = cand_rank
-                np.savez(scene['plan_path'],
-                         arm_q=traj['arm_q'], hand_q=traj['hand_q'], stage_ids=traj['stage_ids'],
-                         arm_joint_names=np.array(RB5_ARM_JOINT_ORDER),
-                         hand_joint_names=np.array(XHAND_RIGHT_DEFAULT_JOINT_ORDER))
-                return {'ok': True, 'plan_path': scene['plan_path'],
-                        'grasp_rank': cand_rank, 'num_candidates': len(data_all),
-                        'stage_lengths': traj['stage_lengths']}
-            last_reason = traj.get('reason', 'unknown')
-        return {'ok': False, 'reason': f'all_candidates_failed:{last_reason}',
-                'num_candidates': len(data_all)}
+            if not traj.get('ok'):
+                reason = traj.get('reason', 'unknown')
+                failures[reason] = failures.get(reason, 0) + 1
+                continue
+            path = os.path.join(plan_dir, f'plan_g{len(plans):02d}.npz')
+            np.savez(path,
+                     arm_q=traj['arm_q'], hand_q=traj['hand_q'], stage_ids=traj['stage_ids'],
+                     arm_joint_names=np.array(RB5_ARM_JOINT_ORDER),
+                     hand_joint_names=np.array(XHAND_RIGHT_DEFAULT_JOINT_ORDER))
+            plans.append({
+                'plan_path': path,
+                'grasp_rank': cand_rank,                       # 다양성 선별 목록 내 순위
+                'grasp_index': int(ci),                        # 필터 통과 후보 배열 인덱스
+                'ee_pose_dist': float(pos_d[ci] + rot_d[ci]),  # 랭킹 점수 (m + rad)
+                'grasp_pose_world': np.round(grasp_rhl_w[ci], 6).tolist(),
+                'stage_lengths': traj['stage_lengths'],
+            })
+
+        common = {'num_candidates': int(len(data_all)), 'num_selected': len(selected),
+                  'attempts': attempts, 'failures': failures,
+                  'plan_seconds': round(time.time() - t0, 1)}
+        if not plans:
+            worst = max(failures, key=failures.get) if failures else 'no_candidate'
+            return dict(common, ok=False, reason=f'all_candidates_failed:{worst}')
+        return dict(common, ok=True, plans=plans)
+
+    def _select_diverse(self, order, grasp_rhl_w):
+        """EE 거리순(order)으로 훑되, 이미 뽑은 파지와 위치·회전이 **둘 다** 임계 이내인
+        후보는 중복으로 보고 버린다. BODex 100개 중 상위권이 사실상 같은 파지로 채워지는
+        것을 막는 장치. 임계 0이면 필터 없이 거리순 상위 max_candidates_try개."""
+        pcfg = self.config['planner']
+        min_pos = float(pcfg.get('grasp_min_sep_pos', 0.0))
+        min_rot = float(pcfg.get('grasp_min_sep_rot_deg', 0.0)) * np.pi / 180
+        max_sel = int(pcfg['max_candidates_try'])
+        if min_pos <= 0 and min_rot <= 0:
+            return [int(i) for i in order[:max_sel]]
+        rots = Rot.from_quat(grasp_rhl_w[:, 3:], scalar_first=True)
+        sel = []
+        for idx in order:
+            i = int(idx)
+            dup = any(np.linalg.norm(grasp_rhl_w[i, :3] - grasp_rhl_w[j, :3]) < min_pos
+                      and abs((rots[j].inv() * rots[i]).magnitude()) < min_rot for j in sel)
+            if not dup:
+                sel.append(i)
+                if len(sel) >= max_sel:
+                    break
+        return sel
 
     def _plan_stages(self, ci, data_all, key_pose_base, start_arm_q, obj_pose_w, scene,
                      world_with_obj, world_table_only, Pose, JointState, MotionGenPlanConfig, WorldConfig):
