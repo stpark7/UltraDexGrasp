@@ -3,8 +3,9 @@
 두 워커(isaac601 executor, bodex planner)를 서브프로세스로 띄우고 파일 RPC로
 에피소드 루프를 돌린다. 한 에피소드(=씬 1개)마다 플래너가 서로 다른 파지를 최대
 planner.num_plans개 계획하고, 드라이버는 그것을 **전부** 실행해 각각 하나의 데모로
-저장한다(파지·궤적 다양성이 목적). 2번째 이후 파지는 실행 전에 물체를 계획 당시
-자세로 되돌린다(executor reset) — 앞선 실행이 물체를 place 위치로 옮겨놨기 때문.
+저장한다(파지·궤적 다양성이 목적). 모든 파지는 실행 전에 물체를 계획 당시
+자세로 되돌린다(executor reset) — 앞선 실행이 물체를 place 위치로 옮겨놨기 때문이고,
+첫 파지도 같은 절차를 거쳐야 replay 검증이 비트 단위로 재현된다.
 오브젝트당 최대 episodes_per_object 에피소드, 성공 데모 successes_per_object개
 달성 시 다음 오브젝트로.
 
@@ -13,10 +14,12 @@ planner.num_plans개 계획하고, 드라이버는 그것을 **전부** 실행�
       python3 driver.py --objects core_can_10c9...   (부분 실행)
 산출: {out_dir}/{run_name}/{object}/ep{N}/meta.json               (씬 단위 메타)
       {out_dir}/{run_name}/{object}/ep{N}/g{K}/ {plan.npz, demo_*_True.mp4,
-                                                 trace.npz, meta.json}
+                                                 trace.npz, depth.npz, meta.json}
       {out_dir}/{run_name}/failed/{object}/ep{N}/[g{K}/]          (실패 산출물 전체)
-      {out_dir}/{run_name}/summary.json
+      {out_dir}/{run_name}/{summary.json, config.yaml, robot_cfg.json,
+                            trace_schema.json, assets/<object>/...}   (run 단위 공통 파일)
 성공 데모만 {object}/ 아래 남으므로 학습 데이터는 failed/ 만 제외하면 된다.
+데이터 스키마는 docs/how_ultradexgrasp_works.md §7, 검증은 tools/replay_episode.py.
 """
 import argparse
 import json
@@ -136,15 +139,77 @@ def pose_drift(a, b):
     return [round(dp, 6), round(2 * math.acos(dot), 6)]
 
 
-def choose_scale_and_pose(obj_dir, preferred_scale, rng):
+def resolve_object_dir(config, code):
+    """objects.root → objects.extra_roots 순서로 <root>/<code>/mesh/simplified.obj 를 찾는다."""
+    roots = [config['objects']['root']] + list(config['objects'].get('extra_roots') or [])
+    for root in roots:
+        d = os.path.join(REPO, root, code)
+        if os.path.exists(os.path.join(d, 'mesh', 'simplified.obj')):
+            return d
+    raise FileNotFoundError(f'object {code!r} not found under {roots} '
+                            f'(need <root>/{code}/mesh/simplified.obj — see docs/adding_objects.md)')
+
+
+_CODE_PREFIXES = ('core', 'sem', 'ddg', 'mujoco', 'ycb', 'bigbird', 'kit')
+
+
+def object_name_from_code(code, config):
+    """언어 라벨용 물체 이름. objects.labels_by_code 우선, 없으면 코드에서 휴리스틱 생성:
+    데이터셋 접두 토큰·해시(16자 이상 hex)·숫자 토큰 제거, CamelCase 분리, 소문자."""
+    labels = (config['objects'].get('labels_by_code') or {})
+    if code in labels:
+        return str(labels[code])
+    import re
+    words = []
+    for tok in code.split('_'):
+        if not tok or (tok.lower() in _CODE_PREFIXES and not words):
+            continue
+        if tok.isdigit() or (len(tok) >= 16 and re.fullmatch(r'[0-9a-f]+', tok)):
+            continue
+        words += re.findall(r'[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+', tok)
+    return ' '.join(w.lower() for w in words) or code
+
+
+def language_label(code, config):
+    name = object_name_from_code(code, config)
+    template = (config.get('record') or {}).get('task_template') or 'Pick up the {object} and place it at the target location.'
+    return {'object_name': name, 'task': template.format(object=name)}
+
+
+def copy_object_asset(obj_dir, dst_dir):
+    """run/assets/<code>/ 에 mesh/simplified.obj(+mtl/텍스처)와 info/*.json 을 1회 복사. 반환: 복사된 상대경로 목록."""
+    if os.path.exists(os.path.join(dst_dir, 'mesh', 'simplified.obj')):
+        return None
+    copied = []
+    for sub, pattern in (('mesh', ('simplified.obj', 'material.mtl', 'material_0.png')), ('info', None)):
+        src_sub = os.path.join(obj_dir, sub)
+        if not os.path.isdir(src_sub):
+            continue
+        os.makedirs(os.path.join(dst_dir, sub), exist_ok=True)
+        for name in sorted(os.listdir(src_sub)):
+            if pattern is None and not name.endswith('.json'):
+                continue
+            if pattern is not None and name not in pattern:
+                continue
+            shutil.copy2(os.path.join(src_sub, name), os.path.join(dst_dir, sub, name))
+            copied.append(f'{sub}/{name}')
+    return copied
+
+
+def choose_scale_and_pose(obj_dir, preferred_scale, rng, fixed_scale=None):
+    """scale 과 안정 자세(tabletop_pose) 선택. fixed_scale(objects.scale_by_code) 이 있으면 클램핑 없이
+    그 값을 쓰고 자세는 index 0 (import_object 가 저작 자세를 0번에 둔다). 요(yaw)는 항상 랜덤."""
     poses = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_pose.json')))
     scales = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_scale.json')))
-    candidates = []
-    for i, (pose, (lo, hi)) in enumerate(zip(poses, scales)):
-        s = min(max(preferred_scale, lo), hi)
-        candidates.append((abs(s - preferred_scale), s, i, pose))
-    candidates.sort(key=lambda c: c[0])
-    _, scale, pose_idx, pose = candidates[0]
+    if fixed_scale is not None:
+        scale, pose_idx, pose = float(fixed_scale), 0, poses[0]
+    else:
+        candidates = []
+        for i, (pose, (lo, hi)) in enumerate(zip(poses, scales)):
+            s = min(max(preferred_scale, lo), hi)
+            candidates.append((abs(s - preferred_scale), s, i, pose))
+        candidates.sort(key=lambda c: c[0])
+        _, scale, pose_idx, pose = candidates[0]
     yaw = rng.uniform(-math.pi, math.pi)
     qz = [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
     quat = quat_mul_wxyz(qz, pose[3:])
@@ -164,7 +229,10 @@ def main():
     config = load_config(args.config)
     rng = random.Random(args.seed)
     codes = args.objects if args.objects else config['objects'][f'codes_{args.object_set}']
-    obj_root = os.path.join(REPO, config['objects']['root'])
+    obj_dirs = {code: resolve_object_dir(config, code) for code in codes}  # 실행 전에 전부 확인
+    scale_by_code = config['objects'].get('scale_by_code') or {}
+    collision_by_code = config['objects'].get('collision_by_code') or {}
+    collision_default = config['sim'].get('object_collision_approximation', 'convexHull')
     run_dir = os.path.join(REPO, config['run']['out_dir'], args.run_name)
     rpc_dir = os.path.join(run_dir, 'rpc')
     os.makedirs(rpc_dir, exist_ok=True)
@@ -181,6 +249,15 @@ def main():
     planw.wait_ready(timeout=900)
     print('planner ready')
 
+    # run 단위 공통 파일: 설정 사본, 실제 PhysX 제어기/물리 파라미터, trace 스키마
+    shutil.copy2(args.config, os.path.join(run_dir, 'config.yaml'))
+    rc = execw.call({'op': 'robot_cfg'}, timeout=120)
+    if not rc.get('ok'):
+        raise RuntimeError(f"robot_cfg failed: {rc.get('reason')}")
+    write_json_atomic(os.path.join(run_dir, 'robot_cfg.json'), rc['robot_cfg'])
+    write_json_atomic(os.path.join(run_dir, 'trace_schema.json'),
+                      {'trace.npz': rc['trace_schema'], 'depth.npz': rc['depth_schema']})
+
     ws = config['pickplace']['pick_workspace']
     place_xy = config['pickplace']['place_xy']
     table_h = config['sim']['table_height']
@@ -193,9 +270,13 @@ def main():
 
     try:
         for code in codes:
-            obj_dir = os.path.join(obj_root, code)
+            obj_dir = obj_dirs[code]
             obj_out = os.path.join(run_dir, code)
+            collision = collision_by_code.get(code, collision_default)
             os.makedirs(obj_out, exist_ok=True)
+            asset_rel = os.path.join('assets', code)
+            copy_object_asset(obj_dir, os.path.join(run_dir, asset_rel))
+            language = language_label(code, config)
             episodes, grasp_results = [], []
             successes = 0
             for ep in range(config['run']['episodes_per_object']):
@@ -205,16 +286,20 @@ def main():
                 preferred = config['objects']['scale_preferred']
                 if ep >= config['run'].get('scale_fallback_after', 99):
                     preferred = config['run'].get('scale_fallback', preferred)
-                scale, pose_idx, rest_z, quat = choose_scale_and_pose(obj_dir, preferred, rng)
+                scale, pose_idx, rest_z, quat = choose_scale_and_pose(
+                    obj_dir, preferred, rng, fixed_scale=scale_by_code.get(code))
                 x = rng.uniform(*ws['x'])
                 y = rng.uniform(*ws['y'])
                 pos = [x, y, table_h + rest_z + 0.005]
                 meta = {'object': code, 'episode': ep, 'scale': scale, 'stable_pose_idx': pose_idx,
-                        'spawn_pos': pos, 'spawn_quat_wxyz': quat, 'place_xy': place_xy}
+                        'spawn_pos': pos, 'spawn_quat_wxyz': quat, 'place_xy': place_xy,
+                        'object_dir': obj_dir, 'collision_approximation': collision,
+                        'object_asset': f'{asset_rel}/mesh/simplified.obj', 'language': language}
                 print(f'[{code} ep{ep}] reset at ({x:.3f},{y:.3f}) scale={scale:.3f}')
 
                 r = execw.call({'op': 'reset', 'object_dir': obj_dir, 'scale': scale,
-                                'position': pos, 'orientation_wxyz': quat}, timeout=300)
+                                'position': pos, 'orientation_wxyz': quat,
+                                'collision_approximation': collision}, timeout=300)
                 meta['reset'] = r
                 if not r.get('ok') or not r.get('settled'):
                     meta['result'] = 'reset_failed'
@@ -260,13 +345,23 @@ def main():
                              'stable_pose_idx': pose_idx, 'spawn_pos': pos,
                              'spawn_quat_wxyz': quat, 'place_xy': place_xy,
                              'object_pose_world': plan_pose, 'T_world_base': r['T_world_base'],
-                             'start_arm_q': r['start_arm_q'], 'plan_file': 'plan.npz',
+                             'start_arm_q': r['start_arm_q'], 'start_hand_q': r.get('start_hand_q'),
+                             'ee_pose_world': r.get('ee_pose_world'), 'tcp_pose_world': r.get('tcp_pose_world'),
+                             'object_asset': f'{asset_rel}/mesh/simplified.obj', 'object_dir': obj_dir,
+                             'object_physics': r.get('object'), 'collision_approximation': collision,
+                             'language': language, 'robot_cfg': 'robot_cfg.json',
+                             'trace_schema': 'trace_schema.json', 'plan_file': 'plan.npz',
                              'plan': {kk: vv for kk, vv in pl.items() if kk != 'plan_path'}}
 
-                    if k > 0:  # 직전 실행이 물체를 place 위치로 옮겨놨다 → 원위치 복구
+                    # 모든 파지(k=0 포함)를 "정착 pose 에 재배치 + 속도 0" 상태에서 시작한다. k>0 은 직전 실행이
+                    # 물체를 place 위치로 옮겨놨기 때문이고, k=0 도 같은 절차를 거쳐야 낙하 정착 직후의 잔류
+                    # 미소 속도/접촉 상태가 사라져 tools/replay_episode 가 같은 절차로 비트 단위 재생을 할 수 있다
+                    # (2026-08-29 실측: 재배치 없이 실행한 첫 파지만 replay 오차 10 mm, 나머지는 0.00 mm).
+                    if True:
                         rr = execw.call({'op': 'reset', 'object_dir': obj_dir, 'scale': scale,
                                          'position': plan_pose[:3],
-                                         'orientation_wxyz': plan_pose[3:]}, timeout=300)
+                                         'orientation_wxyz': plan_pose[3:],
+                                         'collision_approximation': collision}, timeout=300)
                         drift = pose_drift(rr.get('object_pose_world'), plan_pose)
                         gmeta['reset'] = rr
                         gmeta['reset_drift'] = drift
@@ -286,9 +381,12 @@ def main():
                     gmeta['execute'] = e
                     ok = bool(e.get('ok') and e.get('success'))
                     gmeta['result'] = 'success' if ok else 'exec_failed'
+                    files = dict(e.get('files') or {})
                     if os.path.exists(video_tmp):
-                        os.replace(video_tmp,
-                                   os.path.join(g_dir, f'demo_{code}_ep{ep}_g{k}_{ok}.mp4'))
+                        video_name = f'demo_{code}_ep{ep}_g{k}_{ok}.mp4'
+                        os.replace(video_tmp, os.path.join(g_dir, video_name))
+                        files[video_name] = files.pop('demo.mp4', 'rgb:primary')
+                    gmeta['files'] = files
                     finalize_dir(g_dir, failed_g_dir, gmeta, keep=ok)
                     ep_meta_results.append(gmeta['result'])
                     grasp_results.append(gmeta['result'])

@@ -17,6 +17,9 @@ sim:
   disable_robot_gravity: true
   disable_self_collision: true   # v3 에셋 index 콜라이더 결함 → sim self-collision off (cuRobo가 담당)
   hand_stiffness_scale: 4.0      # Milestone A 실측: 저작 손 게인 부족 → ×4
+  # 물체 콜라이더 근사 기본값: convexHull(기존 배치 기준선) | convexDecomposition | sdf.
+  # 코드별 예외는 objects.collision_by_code.
+  object_collision_approximation: convexHull
 
 planner:
   curobo_robot_config: 'curobo_rb5/rb5_xhand_right.yml'   # asset_path 기준 상대경로
@@ -47,6 +50,22 @@ pickplace:
   # 넘으면 그 파지는 실행하지 않고 reset_drift 로 기록(계획 전제가 깨진 상태라 무의미)
   reset_drift_tol_pos: 0.005     # m
   reset_drift_tol_rot_deg: 5.0
+
+# 에피소드 데이터 기록 (isaacexec/episode.py TRACE_SCHEMA, docs/how_ultradexgrasp_works.md §7).
+# 관절/물체/손목 상태·속도·F/T·손끝 접촉력은 항상 기록되고, 여기서는 카메라/depth/부가 항목만 고른다.
+record:
+  cameras:
+    head:  {prim: '/World/head_camera', rgb: true, depth: true}
+    # 손목 카메라(USD tcp/tool_camera). rgb/depth 를 켜면 렌더 프로덕트가 하나 더 생겨 스텝당 렌더 비용 증가.
+    wrist: {prim: '/World/right_arm/geom/tcp/tool_camera', rgb: false, depth: false}
+  primary_camera: head           # demo_*.mp4 로 저장되는 카메라 (나머지는 rgb_<cam>.mp4)
+  resolution: [640, 480]
+  depth_max_m: 5.0               # depth.npz(uint16 mm) 에서 이 거리 이상은 0
+  rgb_npz: false                 # true 면 rgb_<cam>.npz(무손실 uint8)도 저장 (데모당 ~100 MB)
+  fingertip_contact_forces: true # RigidPrim(track_contact_forces) 손끝 net contact force
+  link_wrenches: true            # 오른팔 전 링크 incoming joint 반력 (N,39,6)
+  # 언어 라벨: objects.labels_by_code 에 없는 코드는 코드명에서 휴리스틱으로 물체 이름을 만든다.
+  task_template: 'Pick up the {object} and place it at the target location.'
 
 objects:
   root: 'asset/object_mesh/BODex/DGN_2k/processed_data'
@@ -90,6 +109,42 @@ objects:
     - sem_LightBulb_9bc4b599b49a85f4cb1aec8410bf4988
     - sem_TapeDispenser_cd4b3d3c0882d34c55fa258228485acf
   scale_preferred: 0.08
+  # --- 사용자 추가 오브젝트 (docs/adding_objects.md) ---
+  # root 에 없는 코드는 extra_roots 를 순서대로 탐색한다. tools/import_object.py 의 기본 출력 위치.
+  extra_roots:
+    - asset/object_mesh/custom
+  # 코드별 고정 scale: 있으면 scale_preferred·tabletop_scale 클램핑·scale_fallback 을 모두 무시하고
+  # 이 값을 그대로 쓴다(자세는 tabletop_pose[0]). import_object 가 출력하는 real_scale = 실물 크기.
+  scale_by_code:
+    ycb_bowl: 0.1183
+    ycb_mug: 0.0858
+    ycb_plate: 0.1848
+  # 코드별 sim 콜라이더 근사 (기본 sim.object_collision_approximation). 오목한 물체(그릇·컵)는
+  # convexHull 이 속을 채워 림/안쪽 파지가 물리적으로 불가능해지므로 convexDecomposition 을 쓴다.
+  collision_by_code:
+    ycb_bowl: convexDecomposition
+    ycb_mug: convexDecomposition
+    ycb_plate: convexDecomposition
+  # accessory — /home/lee/Downloads/rb_xhand/accessory (실물 RB5+XHand 셋업의 YCB 식기 3종),
+  # tools/import_object.py 로 변환, 실물 크기로 실행.
+  codes_accessory:
+    - ycb_bowl
+    - ycb_mug
+    - ycb_plate
+  # 언어 라벨용 물체 이름(없으면 코드에서 자동 생성: 접두/해시/숫자 제거, CamelCase 분리)
+  labels_by_code:
+    ddg_bigbird_advil_liqui_gels: advil bottle
+    ddg_kit_CoffeeBox: coffee box
+    mujoco_Cole_Hardware_Mug_Classic_Blue: blue mug
+    mujoco_Crayola_Washable_Sidewalk_Chalk_16_pack: chalk box
+    mujoco_Perricone_MD_Nutritive_Cleanser: cleanser bottle
+    mujoco_Olive_Kids_Birdie_Lunch_Box: lunch box
+    mujoco_Office_Depot_Canon_PG21XL_Remanufactured_Ink_Cartridge_Black: ink cartridge box
+    sem_FoodItem_2ddf6075c2e4fe46b5de9f9c43608e2e: food item
+    sem_DrinkingUtensil_1ea9ea99ac8ed233bf355ac8109b9988: cup
+    ycb_bowl: bowl
+    ycb_mug: mug
+    ycb_plate: plate
   # 대표 오브젝트 1개 — BODex 워밍업(planner)과 브링업 게이트 G4(executor) 전용.
   # 배치 목록과 무관하게 고정이어야 게이트 결과가 배치 교체에 흔들리지 않는다.
   warmup_code: core_can_10c9a321485711a88051229d056d81db

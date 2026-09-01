@@ -8,6 +8,13 @@ sibling 체크아웃(/home/lee/sangtae/UltraDexGrasp, Isaac 5.1 M0-M2)에서 실
 패턴을 이월: libstdc++ 프리로드, Newton 스키마 제거, 로봇 링크 disableGravity,
 (물체,스케일)당 1회 저작 + pose-only 리셋, 저작 직후 1스텝 커밋, warm_up 정착 루프,
 카메라 빈 프레임 가드, deg(USD)/rad(런타임) 단일 소스(robot_const).
+
+데이터 기록용 센서(추가 센서 프림 없음 — 전부 PhysX 가 이미 계산하는 값을 읽는다):
+- 링크 pose/속도: SingleRigidPrim(tcp, right_hand_link, 물체)
+- 손목/플랜지 F/T: articulation get_measured_joint_forces (링크 incoming joint 반력; *_tip 링크는
+  콜라이더/질량이 없어 반력이 항상 0 이므로 손끝은 접촉력으로만 기록)
+- 손끝 접촉력: RigidPrim(track_contact_forces) — 손가락 원위지 link2 + tip
+- depth: Camera distance_to_image_plane annotator
 """
 import os
 
@@ -15,13 +22,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 from isaacsim.core.api import World
-from isaacsim.core.prims import SingleArticulation, SingleRigidPrim
+from isaacsim.core.prims import RigidPrim, SingleArticulation, SingleRigidPrim
 from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
 from isaacsim.core.utils.types import ArticulationAction
 from isaacsim.sensors.camera import Camera
 
 from isaacexec.robot_const import (
-    RB5_LEFT_HOME_JOINT, RB5_RIGHT_HOME_JOINT,
+    RB5_ARM_JOINT_ORDER, RB5_LEFT_HOME_JOINT, RB5_RIGHT_HOME_JOINT,
     XHAND_LEFT_DEFAULT_JOINT_ORDER, XHAND_RIGHT_DEFAULT_JOINT_ORDER,
     XHAND_LEFT_HOME_JOINT, XHAND_RIGHT_HOME_JOINT, build_canonical_index,
 )
@@ -30,6 +37,17 @@ from isaacexec.usd_util import (
     set_articulation_self_collision, set_links_disable_gravity,
 )
 from isaacexec.object_util import author_object_prim
+from isaacexec.episode import FINGER_NAMES
+
+# 손가락별 원위지 링크(접촉력 집계 대상)와 tip 링크(incoming 고정조인트 반력) — USD 링크 이름
+FINGER_DISTAL_LINKS = {
+    'thumb': ['right_hand_thumb_rota_link2', 'right_hand_thumb_rota_tip'],
+    'index': ['right_hand_index_rota_link2', 'right_hand_index_rota_tip'],
+    'mid': ['right_hand_mid_link2', 'right_hand_mid_tip'],
+    'ring': ['right_hand_ring_link2', 'right_hand_ring_tip'],
+    'pinky': ['right_hand_pinky_link2', 'right_hand_pinky_tip'],
+}
+DEFAULT_CAMERAS = {'head': {'prim': '/World/head_camera', 'rgb': True, 'depth': True}}
 
 
 def calculate_angle_between_quat(q1, q2):
@@ -44,8 +62,11 @@ class PickPlaceEnv:
 
         self.config = config
         self.sim_config = config['sim']
+        self.record_config = config.get('record') or {}
         self.hand_dof = 12
         self.table_height = self.sim_config['table_height']
+        self.arm_joint_names = list(RB5_ARM_JOINT_ORDER)
+        self.hand_joint_names = list(XHAND_RIGHT_DEFAULT_JOINT_ORDER)
 
         self.world = World(physics_dt=self.timestep, rendering_dt=self.timestep,
                            stage_units_in_meters=1.0, backend='numpy')
@@ -57,8 +78,10 @@ class PickPlaceEnv:
 
         self._set_up_robot(stage)
         self.object = None
+        self.object_info = None
         self._authored_object_key = None
-        self._set_up_camera()
+        self._set_up_sensors()
+        self._set_up_cameras()
         self.world.reset()
         self._post_reset_setup()
         self.world.render()
@@ -74,6 +97,8 @@ class PickPlaceEnv:
         physx.CreateBroadphaseTypeAttr().Set('MBP')
         physx.CreateEnableCCDAttr().Set(False)
         physx.CreateBounceThresholdAttr().Set(2.0)
+        self.physics_scene_cfg = {'solver_type': 'TGS', 'gpu_dynamics': False, 'broadphase': 'MBP',
+                                  'ccd': False, 'bounce_threshold': 2.0}
 
     def _set_up_robot(self, stage):
         self.robot_left = SingleArticulation(prim_path=self.sim_config['left_articulation_prim'], name='robot_left')
@@ -88,11 +113,44 @@ class PickPlaceEnv:
             set_articulation_self_collision(stage, self.sim_config['left_articulation_prim'], enabled=False)
             set_articulation_self_collision(stage, self.sim_config['right_articulation_prim'], enabled=False)
 
-    def _set_up_camera(self):
-        self.camera_dict = {
-            'Primary_0': Camera(prim_path=self.sim_config['head_camera_prim'], name='Primary_0',
-                                resolution=(640, 480)),
-        }
+    def _link_path(self, link_name):
+        """오른팔 링크 이름 → 씬 프림 경로 (articulation root prim 의 부모 = geom Xform 아래)."""
+        geom_root = os.path.dirname(self.sim_config['right_articulation_prim'])
+        return f'{geom_root}/{link_name}'
+
+    def _set_up_sensors(self):
+        """world.reset() 이전에 만들어야 하는 물리 뷰. contact report API 는 시뮬 시작 전에 저작돼야 한다."""
+        self.ee_right = SingleRigidPrim(prim_path=self.sim_config['right_ee_prim'], name='ee_right')
+        self.tcp_right = SingleRigidPrim(prim_path=self._link_path('tcp'), name='tcp_right')
+        self.world.scene.add(self.ee_right)
+        self.world.scene.add(self.tcp_right)
+        self.contact_view = None
+        if self.record_config.get('fingertip_contact_forces', True):
+            paths = [self._link_path(l) for f in FINGER_NAMES for l in FINGER_DISTAL_LINKS[f]]
+            # PhysX tensor API: 센서 패턴이 리스트면 필터도 같은 길이의 리스트-of-리스트여야 한다 (빈 필터 = 전체 접촉)
+            self.contact_view = RigidPrim(prim_paths_expr=paths, name='fingertip_contacts',
+                                          track_contact_forces=True, prepare_contact_sensors=True,
+                                          contact_filter_prim_paths_expr=[[] for _ in paths],
+                                          reset_xform_properties=False)
+            self.world.scene.add(self.contact_view)
+
+    def _set_up_cameras(self):
+        cams = self.record_config.get('cameras') or DEFAULT_CAMERAS
+        res = tuple(self.record_config.get('resolution', [640, 480]))
+        self.cameras, self.rgb_cameras, self.depth_cameras = {}, [], []
+        for name, c in cams.items():
+            if not (c.get('rgb') or c.get('depth')):
+                continue  # 렌더 프로덕트 자체를 만들지 않는다 (비용 0)
+            self.cameras[name] = Camera(prim_path=c['prim'], name=f'cam_{name}', resolution=res)
+            if c.get('rgb'):
+                self.rgb_cameras.append(name)
+            if c.get('depth'):
+                self.depth_cameras.append(name)
+        if not self.cameras:
+            raise ValueError('record.cameras: at least one camera with rgb or depth is required')
+        self.primary_camera = self.record_config.get('primary_camera') or next(iter(self.cameras))
+        if self.primary_camera not in self.cameras:
+            raise ValueError(f'record.primary_camera {self.primary_camera!r} not in {list(self.cameras)}')
 
     def _post_reset_setup(self):
         self.LEFT_CANONICAL_FROM_PHYSX = build_canonical_index(self.robot_left.dof_names, XHAND_LEFT_DEFAULT_JOINT_ORDER)
@@ -128,10 +186,16 @@ class PickPlaceEnv:
         self.robot_right_transformation = get_prim_world_transform(stage, self.sim_config['right_base_prim'])
         self.robot_left_transformation = get_prim_world_transform(stage, self.sim_config['left_base_prim'])
 
-        self.ee_right = SingleRigidPrim(prim_path=self.sim_config['right_ee_prim'], name='ee_right')
+        # 링크 incoming joint 반력 행 인덱스 (PhysX body 순서)
+        self.right_body_names = list(self.robot_right._articulation_view.body_names)
+        self._row = {name: i for i, name in enumerate(self.right_body_names)}
+        self.wrist_row = self._row['right_hand_link']
+        self.tcp_row = self._row['tcp']
 
-        for camera in self.camera_dict.values():
+        for camera in self.cameras.values():
             camera.initialize()
+        for name in self.depth_cameras:
+            self.cameras[name].add_distance_to_image_plane_to_frame()
 
     # ---------- 액션/스텝 ----------
 
@@ -154,31 +218,147 @@ class PickPlaceEnv:
         if render:
             self.world.render()
 
+    # ---------- 측정 ----------
+
+    @staticmethod
+    def _pose7(prim):
+        pos, quat = prim.get_world_pose()
+        return np.concatenate([np.asarray(pos), np.asarray(quat)]).astype(np.float64)
+
     def get_ee_pose(self):
         """right_hand_link의 world pose (pos3 + quat wxyz)."""
-        pos, quat = self.ee_right.get_world_pose()
-        return np.concatenate([np.asarray(pos), np.asarray(quat)]).astype(np.float64)
+        return self._pose7(self.ee_right)
 
     def get_qpos(self):
         qpos_l = np.asarray(self.robot_left.get_joint_positions())[self.LEFT_CANONICAL_FROM_PHYSX]
         qpos_r = np.asarray(self.robot_right.get_joint_positions())[self.RIGHT_CANONICAL_FROM_PHYSX]
         return qpos_l.astype(np.float64), qpos_r.astype(np.float64)
 
-    def get_rgb(self):
-        rgba = self.camera_dict['Primary_0'].get_rgba()
+    def get_state(self, link_wrenches=True):
+        """한 프레임의 전체 측정값 dict (isaacexec.episode.TRACE_SCHEMA 참조)."""
+        il, ir = self.LEFT_CANONICAL_FROM_PHYSX, self.RIGHT_CANONICAL_FROM_PHYSX
+        q_r = np.asarray(self.robot_right.get_joint_positions(), dtype=np.float64)[ir]
+        qd_r = np.asarray(self.robot_right.get_joint_velocities(), dtype=np.float64)[ir]
+        tau_r = np.asarray(self.robot_right.get_measured_joint_efforts(), dtype=np.float64)[ir]
+        q_l = np.asarray(self.robot_left.get_joint_positions(), dtype=np.float64)[il]
+        qd_l = np.asarray(self.robot_left.get_joint_velocities(), dtype=np.float64)[il]
+        jf = np.asarray(self.robot_right.get_measured_joint_forces(), dtype=np.float64)  # (L,6) 링크 순서
+        st = {
+            'arm_q': q_r[:6], 'arm_qd': qd_r[:6], 'arm_tau': tau_r[:6],
+            'hand_q': q_r[6:], 'hand_qd': qd_r[6:], 'hand_tau': tau_r[6:],
+            'left_q': q_l, 'left_qd': qd_l,
+            'object_pose': self.get_object_pose(),
+            'object_lin_vel': np.asarray(self.object.get_linear_velocity(), dtype=np.float64) if self.object is not None else np.zeros(3),
+            'object_ang_vel': np.asarray(self.object.get_angular_velocity(), dtype=np.float64) if self.object is not None else np.zeros(3),
+            'wrist_pose': self._pose7(self.ee_right),
+            'wrist_lin_vel': np.asarray(self.ee_right.get_linear_velocity(), dtype=np.float64),
+            'wrist_ang_vel': np.asarray(self.ee_right.get_angular_velocity(), dtype=np.float64),
+            'tcp_pose': self._pose7(self.tcp_right),
+            'tcp_lin_vel': np.asarray(self.tcp_right.get_linear_velocity(), dtype=np.float64),
+            'tcp_ang_vel': np.asarray(self.tcp_right.get_angular_velocity(), dtype=np.float64),
+            'wrist_wrench': jf[self.wrist_row],
+            'tcp_wrench': jf[self.tcp_row],
+        }
+        if link_wrenches:
+            st['link_wrench'] = jf
+        if self.contact_view is not None:
+            # dt 를 안 넘기면 물리 스텝당 '임펄스(N·s)' 가 돌아온다 (Isaac API 기본 dt=1.0) → 물리 dt 로 나눠 N 으로
+            f = np.asarray(self.contact_view.get_net_contact_forces(dt=self.timestep), dtype=np.float64)  # (10,3) world, N
+            st['fingertip_contact_force'] = f.reshape(len(FINGER_NAMES), -1, 3).sum(axis=1)
+        for name, cam in self.cameras.items():
+            p, q = cam.get_world_pose(camera_axes='world')
+            st[f'camera_pose_{name}'] = np.concatenate([np.asarray(p), np.asarray(q)]).astype(np.float64)
+            p, q = cam.get_world_pose(camera_axes='ros')
+            st[f'camera_pose_ros_{name}'] = np.concatenate([np.asarray(p), np.asarray(q)]).astype(np.float64)
+        return st
+
+    def get_rgb(self, name=None):
+        cam = self.cameras[name or self.primary_camera]
+        rgba = cam.get_rgba()
         rgba = np.asarray(rgba) if rgba is not None else None
         if rgba is None or rgba.size == 0:
-            raise RuntimeError("camera 'Primary_0' returned an empty RGBA frame "
+            raise RuntimeError(f"camera {name or self.primary_camera!r} returned an empty RGBA frame "
                                "(render products not warmed up — call world.render() a few times)")
         return rgba[..., :3].astype(np.uint8)
+
+    def get_depth_mm(self, name, max_m=5.0):
+        """distance_to_image_plane → uint16 mm. 무효(NaN/inf/클리핑 밖/max 초과)는 0."""
+        d = self.cameras[name].get_depth()
+        if d is None:
+            raise RuntimeError(f"camera {name!r} returned no depth (annotator not warmed up)")
+        d = np.asarray(d, dtype=np.float32)
+        valid = np.isfinite(d) & (d > 0) & (d < max_m)
+        out = np.zeros(d.shape, dtype=np.uint16)
+        out[valid] = np.round(d[valid] * 1000.0).astype(np.uint16)
+        return out
+
+    def get_camera_intrinsics(self, name):
+        return np.asarray(self.cameras[name].get_intrinsics_matrix(), dtype=np.float64)
+
+    def get_camera_resolution(self, name):
+        return tuple(int(v) for v in self.cameras[name].get_resolution())
+
+    def get_robot_cfg(self):
+        """실제 PhysX 에 적용된 제어기/물리 파라미터 덤프 (run/robot_cfg.json 용)."""
+        def arm_block(robot, idx, names, home):
+            props = robot.dof_properties
+            blk = {'dof_names_canonical': list(names), 'dof_names_physx': list(robot.dof_names),
+                   'canonical_from_physx_index': [int(i) for i in idx],
+                   'home_q': [float(v) for v in home], 'drive': 'position (PD: tau = kp*(q_cmd-q) - kd*qd)'}
+            kps = np.asarray(robot.get_articulation_controller().get_gains()[0], dtype=np.float64)
+            kds = np.asarray(robot.get_articulation_controller().get_gains()[1], dtype=np.float64)
+            blk['stiffness'] = kps[idx].tolist()
+            blk['damping'] = kds[idx].tolist()
+            for key, out in (('maxEffort', 'max_effort'), ('maxVelocity', 'max_velocity'),
+                             ('lower', 'lower'), ('upper', 'upper')):
+                if key in props.dtype.names:
+                    blk[out] = np.asarray(props[key], dtype=np.float64)[idx].tolist()
+            blk['solver_position_iterations'] = 25
+            blk['solver_velocity_iterations'] = 1
+            blk['body_names'] = list(robot._articulation_view.body_names)
+            return blk
+
+        cams = {}
+        for name, cam in self.cameras.items():
+            p, q = cam.get_world_pose(camera_axes='world')
+            pr, qr = cam.get_world_pose(camera_axes='ros')
+            cams[name] = {'prim': cam.prim_path, 'resolution_wh': list(self.get_camera_resolution(name)),
+                          'intrinsics': self.get_camera_intrinsics(name).tolist(),
+                          'focal_length_mm': float(cam.get_focal_length()),
+                          'pose_world_wxyz': np.concatenate([p, q]).tolist(),
+                          'pose_ros_wxyz': np.concatenate([pr, qr]).tolist(),
+                          'rgb': name in self.rgb_cameras, 'depth': name in self.depth_cameras}
+        return {
+            'physics': dict(self.physics_scene_cfg, physics_dt=self.timestep, control_hz=self.control_hz,
+                            frame_skip=self.frame_skip, rendering_per_control_step=1),
+            'right_arm': dict(arm_block(self.robot_right, self.RIGHT_CANONICAL_FROM_PHYSX,
+                                        self.arm_joint_names + self.hand_joint_names, self.init_qpos[1]),
+                              articulation_prim=self.sim_config['right_articulation_prim'],
+                              base_prim=self.sim_config['right_base_prim'],
+                              T_world_base=self.robot_right_transformation.tolist(),
+                              ee_prim=self.sim_config['right_ee_prim'], tcp_prim=self._link_path('tcp'),
+                              hand_stiffness_scale=float(self.sim_config.get('hand_stiffness_scale', 1.0)),
+                              self_collision=not self.sim_config.get('disable_self_collision', True),
+                              gravity=not self.sim_config.get('disable_robot_gravity', True)),
+            'left_arm': dict(arm_block(self.robot_left, self.LEFT_CANONICAL_FROM_PHYSX,
+                                       self.arm_joint_names + list(XHAND_LEFT_DEFAULT_JOINT_ORDER), self.init_qpos[0]),
+                             articulation_prim=self.sim_config['left_articulation_prim'],
+                             base_prim=self.sim_config['left_base_prim'],
+                             T_world_base=self.robot_left_transformation.tolist(),
+                             role='홈 자세 유지(계획/제어 없음)'),
+            'cameras': cams,
+            'scene': {'scene_usd': self.sim_config['scene_usd'], 'table_height': self.table_height},
+            'fingers': {'names': FINGER_NAMES, 'distal_links': FINGER_DISTAL_LINKS},
+        }
 
     # ---------- 물체 ----------
 
     def spawn_object(self, mesh_path, scale, position, orientation_wxyz,
-                     mass=None, friction=(0.9, 0.8)):
-        """(물체,스케일)당 1회 저작 + pose-only 리셋. position/orientation은 호출자가 확정."""
+                     mass=None, friction=(0.9, 0.8), approximation='convexHull'):
+        """(물체,스케일,콜라이더 근사)당 1회 저작 + pose-only 리셋. position/orientation은 호출자가 확정.
+        approximation: convexHull(기본) | convexDecomposition | sdf — object_util.author_object_prim 참조."""
         import trimesh
-        key = (mesh_path, float(scale))
+        key = (mesh_path, float(scale), approximation)
         if self._authored_object_key != key:
             mesh = trimesh.load(mesh_path, force='mesh')
             mesh.apply_scale(scale)
@@ -190,7 +370,8 @@ class PickPlaceEnv:
             if self.world.scene.object_exists('object'):
                 self.world.scene.remove_object('object', registry_only=True)
             author_object_prim(get_current_stage(), '/World/object', mesh_path, scale, mass=mass,
-                               static_friction=friction[0], dynamic_friction=friction[1])
+                               static_friction=friction[0], dynamic_friction=friction[1],
+                               approximation=approximation)
             self.object = SingleRigidPrim(prim_path='/World/object', name='object')
             self.world.scene.add(self.object)
             self.world.reset()
@@ -198,6 +379,12 @@ class PickPlaceEnv:
             # (Isaac 5.1 실측 — 6.0.1에서도 유지; 스텝 1회는 무해)
             self.world.step(render=False)
             self._authored_object_key = key
+            self.object_info = {'mesh_path': mesh_path, 'scale': float(scale), 'mass': float(mass),
+                                'static_friction': float(friction[0]), 'dynamic_friction': float(friction[1]),
+                                'collision_approximation': approximation,
+                                'volume_scaled': float(mesh.volume) if mesh.is_watertight else None,
+                                'linear_damping': 0.1, 'angular_damping': 0.1,
+                                'contact_offset': 0.02, 'rest_offset': 0.0}
 
         self.object.set_world_pose(position=np.asarray(position, dtype=np.float64),
                                    orientation=np.asarray(orientation_wxyz, dtype=np.float64))
@@ -207,8 +394,7 @@ class PickPlaceEnv:
     def get_object_pose(self):
         if self.object is None:
             return np.array([0., 0., 0., 1., 0., 0., 0.])
-        position, orientation = self.object.get_world_pose()  # wxyz
-        return np.concatenate([np.asarray(position), np.asarray(orientation)]).astype(np.float64)
+        return self._pose7(self.object)  # wxyz
 
     def reset_to_home(self, settle_object=True):
         """양팔 홈 복귀 + (있으면) 물체 정착. 반환: warm_up 진단 dict."""

@@ -97,6 +97,7 @@ class PickPlacePlanner:
         from curobo.wrap.model.robot_world import RobotWorld, RobotWorldConfig
         self.torch = torch
         self.RobotConfig = RobotConfig
+        self._last_status = 'unknown'
         self.load_yaml = load_yaml
         self.tensor_args = TensorDeviceType('cuda:0')
 
@@ -167,6 +168,8 @@ class PickPlacePlanner:
         with activation_scope:
             res = self.motion_gen.plan_single(start, goal, plan_cfg)
         if not bool(res.success):
+            self._last_status = str(
+                getattr(res, 'status', None) or 'unknown').split('.')[-1]
             return None
         q = res.get_interpolated_plan().position.cpu().numpy()
         return q[1:] if len(q) > 1 else q
@@ -298,6 +301,7 @@ class PickPlacePlanner:
         plan_dir = scene.get('plan_dir') or os.path.dirname(os.path.abspath(scene['plan_path']))
         t0 = time.time()
         plans, failures, attempts = [], {}, 0
+        status_counts = {}  # '<stage>:<cuRobo MotionGenStatus>' → 횟수 (실패 원인 진단용)
 
         for cand_rank, ci in enumerate(selected):
             if len(plans) >= num_plans or time.time() - t0 > budget:
@@ -309,12 +313,18 @@ class PickPlacePlanner:
             if not traj.get('ok'):
                 reason = traj.get('reason', 'unknown')
                 failures[reason] = failures.get(reason, 0) + 1
+                key = f"{reason}:{traj.get('status', 'unknown')}"
+                status_counts[key] = status_counts.get(key, 0) + 1
                 continue
             path = os.path.join(plan_dir, f'plan_g{len(plans):02d}.npz')
             np.savez(path,
                      arm_q=traj['arm_q'], hand_q=traj['hand_q'], stage_ids=traj['stage_ids'],
                      arm_joint_names=np.array(RB5_ARM_JOINT_ORDER),
-                     hand_joint_names=np.array(XHAND_RIGHT_DEFAULT_JOINT_ORDER))
+                     hand_joint_names=np.array(XHAND_RIGHT_DEFAULT_JOINT_ORDER),
+                     # 파지 키프레임 [pregrasp, grasp, squeeze]: 손목 world pose(7), 손 q(12), 팔 q(6)
+                     key_names=np.array(['pregrasp', 'grasp', 'squeeze']),
+                     key_wrist_pose_world=traj['key_wrist_pose_world'],
+                     key_hand_q=traj['key_hand_q'], key_arm_q=traj['key_arm_q'])
             plans.append({
                 'plan_path': path,
                 'grasp_rank': cand_rank,                       # 다양성 선별 목록 내 순위
@@ -322,10 +332,14 @@ class PickPlacePlanner:
                 'ee_pose_dist': float(pos_d[ci] + rot_d[ci]),  # 랭킹 점수 (m + rad)
                 'grasp_pose_world': np.round(grasp_rhl_w[ci], 6).tolist(),
                 'stage_lengths': traj['stage_lengths'],
+                'keyframes': {name: {'wrist_pose_world': np.round(traj['key_wrist_pose_world'][k], 6).tolist(),
+                                     'hand_q': np.round(traj['key_hand_q'][k], 6).tolist(),
+                                     'arm_q': np.round(traj['key_arm_q'][k], 6).tolist()}
+                              for k, name in enumerate(['pregrasp', 'grasp', 'squeeze'])},
             })
 
         common = {'num_candidates': int(len(data_all)), 'num_selected': len(selected),
-                  'attempts': attempts, 'failures': failures,
+                  'attempts': attempts, 'failures': failures, 'status_counts': status_counts,
                   'plan_seconds': round(time.time() - t0, 1)}
         if not plans:
             worst = max(failures, key=failures.get) if failures else 'no_candidate'
@@ -402,22 +416,22 @@ class PickPlacePlanner:
 
         arm0 = plan_arm(start_arm_q, pregrasp_pose, key_qposes[0], world_with_obj)
         if arm0 is None:
-            return {'ok': False, 'reason': 'plan_s0_approach'}
+            return {'ok': False, 'reason': 'plan_s0_approach', 'status': self._last_status}
         reason = audit_stage(
             0, 'approach', start_arm_q, arm0, hand_home, key_qposes[0], world_with_obj)
         if reason:
-            return {'ok': False, 'reason': reason}
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((0, arm0, hand_home, key_qposes[0]))
 
         arm1 = plan_arm(
             arm0[-1], grasp_pose, key_qposes[0], world_table_only,
             collision_activation_distance=near_table_activation)
         if arm1 is None:
-            return {'ok': False, 'reason': 'plan_s1_close'}
+            return {'ok': False, 'reason': 'plan_s1_close', 'status': self._last_status}
         reason = audit_stage(
             1, 'close', arm0[-1], arm1, key_qposes[0], key_qposes[1], world_table_only)
         if reason:
-            return {'ok': False, 'reason': reason}
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((1, arm1, key_qposes[0], key_qposes[1]))
 
         n2 = 12
@@ -425,28 +439,28 @@ class PickPlacePlanner:
         reason = audit_stage(
             2, 'squeeze', arm1[-1], arm2, key_qposes[1], key_qposes[2], world_table_only)
         if reason:
-            return {'ok': False, 'reason': reason}
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((2, arm2, key_qposes[1], key_qposes[2]))
 
         arm3 = plan_arm(
             arm1[-1], lift_pose, key_qposes[2], world_table_only,
             collision_activation_distance=near_table_activation)
         if arm3 is None:
-            return {'ok': False, 'reason': 'plan_s3_lift'}
+            return {'ok': False, 'reason': 'plan_s3_lift', 'status': self._last_status}
         reason = audit_stage(
             3, 'lift', arm1[-1], arm3, key_qposes[2], key_qposes[2], world_table_only)
         if reason:
-            return {'ok': False, 'reason': reason}
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((3, arm3, key_qposes[2], key_qposes[2]))
 
         arm4 = plan_arm(arm3[-1], transport_pose, key_qposes[2], world_table_only)
         if arm4 is None:
-            return {'ok': False, 'reason': 'plan_s4_transport'}
+            return {'ok': False, 'reason': 'plan_s4_transport', 'status': self._last_status}
         stages.append((4, arm4, key_qposes[2], key_qposes[2]))
 
         arm5 = plan_arm(arm4[-1], lower_pose, key_qposes[2], None)
         if arm5 is None:
-            return {'ok': False, 'reason': 'plan_s5_lower'}
+            return {'ok': False, 'reason': 'plan_s5_lower', 'status': self._last_status}
         stages.append((5, arm5, key_qposes[2], key_qposes[2]))
 
         n6 = 15
@@ -454,7 +468,7 @@ class PickPlacePlanner:
 
         arm7 = plan_arm(arm5[-1], retreat_pose, key_qposes[0], None)
         if arm7 is None:
-            return {'ok': False, 'reason': 'plan_s7_retreat'}
+            return {'ok': False, 'reason': 'plan_s7_retreat', 'status': self._last_status}
         stages.append((7, arm7, key_qposes[0], key_qposes[0]))
 
         arm_q, hand_q, stage_ids, stage_lengths = [], [], [], {}
@@ -464,8 +478,14 @@ class PickPlacePlanner:
             hand_q.append(np.linspace(h_start, h_end, T + 1)[1:])
             stage_ids.append(np.full(T, sid, dtype=np.int64))
             stage_lengths[sid] = T
+        # 키프레임(pregrasp/grasp/squeeze): 손목(right_hand_link) world pose, 손 q(XHAND default), 팔 q
+        key_wrist_world = np.stack([mat_to_pq(T_wb @ pq_to_mat(key_pose_base[ci, k])) for k in range(3)])
+        key_arm_q = np.stack([arm0[-1], arm1[-1], arm1[-1]])
         return {'ok': True,
                 'arm_q': np.concatenate(arm_q).astype(np.float32),
                 'hand_q': np.concatenate(hand_q).astype(np.float32),
                 'stage_ids': np.concatenate(stage_ids),
-                'stage_lengths': stage_lengths}
+                'stage_lengths': stage_lengths,
+                'key_wrist_pose_world': key_wrist_world.astype(np.float64),
+                'key_hand_q': key_qposes.astype(np.float32),
+                'key_arm_q': key_arm_q.astype(np.float32)}

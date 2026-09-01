@@ -3,7 +3,11 @@
 실제 executor reset 응답(JSON)을 scene으로 사용해 plan()을 1회 돌리고
 반환된 플랜 전부의 NPZ 형상·스테이지 길이·파지 다양성을 출력한다.
 
-실행: conda run -n bodex python -m planner.tools.smoke_planner <reset_res.json> [object_code]
+실행: conda run -n bodex python -m planner.tools.smoke_planner [reset_res.json] [object_code] [scale]
+      reset_res.json 기본값 planner/tools/smoke_reset_example.json (실제 executor reset 응답 사본).
+      object_code 는 objects.root / objects.extra_roots 에서 찾는다(driver.resolve_object_dir).
+      scale 생략 시 objects.scale_by_code[code] 또는 0.08. reset JSON 의 object_pose_world 는
+      z 만 이 오브젝트의 정착 높이(table_height + tabletop_pose[0].z × scale)로 바꿔 쓴다.
 판정: 'SMOKE_PLANNER RESULT: PASS' 라인.
 """
 import json
@@ -15,7 +19,7 @@ import yaml
 
 
 def main():
-    reset_json = sys.argv[1] if len(sys.argv) > 1 else 'outputs/rpctest/exec_res_0000.json'
+    reset_json = sys.argv[1] if len(sys.argv) > 1 else 'planner/tools/smoke_reset_example.json'
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     os.chdir(repo)
     config = yaml.safe_load(open('config/pickplace.yaml'))
@@ -24,12 +28,20 @@ def main():
     from planner.pickplace_planner import PickPlacePlanner
     planner = PickPlacePlanner(config, repo_root=repo)
 
+    from driver import resolve_object_dir
     code = sys.argv[2] if len(sys.argv) > 2 else config['objects']['warmup_code']
-    obj_dir = os.path.join(repo, config['objects']['root'], code)
+    obj_dir = resolve_object_dir(config, code)
+    scale = float(sys.argv[3]) if len(sys.argv) > 3 else \
+        float((config['objects'].get('scale_by_code') or {}).get(code, 0.08))
+    stable = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_pose.json')))[0]
+    obj_pose = list(r['object_pose_world'])
+    obj_pose[2] = r['table_height'] + stable[2] * scale
+    obj_pose[3:] = stable[3:]
+    print(f'object {code} dir={obj_dir} scale={scale} pose={np.round(obj_pose, 4).tolist()}')
     scene = {
         'object_dir': obj_dir,
-        'object_scale': 0.08,
-        'object_pose_world': r['object_pose_world'],
+        'object_scale': scale,
+        'object_pose_world': obj_pose,
         'T_world_base': r['T_world_base'],
         'start_arm_q': r['start_arm_q'],
         'ee_pose_world': r['ee_pose_world'],

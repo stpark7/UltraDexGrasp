@@ -41,8 +41,9 @@ python3 driver.py --objects core_can_10c9a321485711a88051229d056d81db   # 임의
   `grasp_min_sep_pos`(2 cm) 미만 **그리고** 회전 `grasp_min_sep_rot_deg`(20°) 미만이면
   같은 파지로 보고 버림) → 앞에서부터 최대 `max_candidates_try`(20)개를 계획 시도해
   성공한 것 10개를 채운다. 필터를 끄려면 두 임계를 0으로.
-- 2번째 이후 파지는 실행 전에 executor `reset`으로 물체를 **계획 당시 자세**로 되돌린다
-  (직전 실행이 물체를 place 위치로 옮겨놨기 때문). 복구 오차가
+- 모든 파지는 실행 전에 executor `reset`으로 물체를 **계획 당시 자세**로 되돌린다
+  (2번째 이후는 직전 실행이 물체를 place 위치로 옮겨놨기 때문, 첫 파지는 replay 비트 재현을
+  위해 — 2026-08-29부터). 복구 오차가
   `reset_drift_tol_pos`(5 mm) / `reset_drift_tol_rot_deg`(5°)를 넘으면 계획의 전제가
   깨진 것이므로 그 파지는 실행하지 않고 `reset_drift`로 기록한다.
 - `run.successes_per_object`는 **성공 데모(파지) 누적 수**다(기본 10). 한 에피소드에서
@@ -88,6 +89,37 @@ squeeze q를 사용한다. 빈 월드나 다른 손 자세로 재시도하지 �
 성공 = lifted(z 상승 >0.08 m) AND placed(최종 xy가 place_xy ±0.10 m, z가 초기 정착
 높이 ±0.06 m) AND 파지 전 물체 비이동.
 
+## 에피소드 데이터 기록 (2026-08-29)
+
+`isaacexec/episode.py`(기록기 + 실행 루프, Isaac 무관 numpy)와 `PickPlaceEnv.get_state()`가 매 제어
+스텝(20 Hz)마다 아래를 기록한다. 스키마는 `TRACE_SCHEMA`(→ run 의 `trace_schema.json`), 항목별 대응표는
+`docs/how_ultradexgrasp_works.md` §7.
+
+- 관절: 팔6/손12 위치·속도·토크(`get_measured_joint_efforts`) + 명령, 왼팔 18 측정/명령.
+- 링크: 물체·`right_hand_link`(손목)·`tcp`(플랜지) pose + 선/각속도.
+- F/T: `get_measured_joint_forces()` (39 링크 incoming joint 반력, 링크 로컬). `wrist_wrench` =
+  `attach_right_hand` 고정조인트 행, `tcp_wrench` = `tcp_joint` 행. **별도 센서 프림 없음.** 로봇 중력이
+  꺼져 있어 자중 성분은 없다(정지 시 정확히 0, lift 중엔 물체 무게+관성만). close 단계는 빈 월드로 계획하므로
+  손가락이 테이블을 누르는 데모가 있고, 그때 손목 반력이 100~230 N 으로 0.3 s 정도 지속된다(rec_smoke g00:
+  엄지 원위지가 테이블에 1 cm 박히고 thumb_rota_joint2 가 하한 -10° 를 넘어 -27° 까지 밀림; 팔 토크 60 N·m 로
+  정역학 일치). 실물이면 하드웨어 컴플라이언스로 훨씬 작게 찍힐 힘이라, 데이터 필터링 지표로 쓸 수 있다
+  (`replay_episode --check-only` 의 `wrist_force_max_N`).
+- 손끝: `RigidPrim(track_contact_forces=True)` 로 손가락 원위지 link2+tip net contact force(월드).
+  `get_net_contact_forces(dt=physics_dt)` — dt 를 안 넘기면 스텝당 임펄스(N·s)가 나와 240배 작게 읽힌다.
+  `*_tip` 링크는 콜라이더가 없어 tip 고정조인트 반력은 항상 0 — 기록하지 않는다.
+  PhysX 텐서 API 는 센서 패턴이 리스트면 필터도 같은 길이의 리스트-of-리스트여야 한다(`[[]]*n`),
+  안 맞추면 `sensor_count` NoneType 에러.
+- 카메라: `record.cameras` 로 head / wrist(`tcp/tool_camera`) 각각 rgb/depth 토글. depth 는
+  `distance_to_image_plane` annotator → uint16 mm `depth.npz`. K/pose 는 trace 에 동봉(ROS 광학축 pose 포함).
+- run 단위: `config.yaml` 사본, `robot_cfg.json`(런타임 PD 게인·한계·물리 파라미터·카메라 K), `assets/<code>/`.
+- 파지 키프레임(pregrasp/grasp/squeeze 손목 world pose·손 q·팔 q)은 `plan.npz` `key_*` + meta `plan.keyframes`.
+- 언어 라벨: `objects.labels_by_code` / 코드명 휴리스틱 + `record.task_template` → meta `language`.
+
+비용(can 1개, 227 프레임): 기본(head rgb+depth) 78 ms/프레임·데모당 7 MB, head+wrist 동시 85 ms/프레임·22 MB.
+
+검증: `tools/replay_episode.py` — `--check-only`(파일 무결성, 아무 python) / Isaac 재생(같은 복구 reset
+→ trace 명령 재실행 → 물체·관절·손목 오차, 성공 판정 대조, `replay_report.json`, `REPLAY RESULT:` 라인).
+
 ## 좌표/조인트 규약 (지뢰밭 — 전부 이름 기반)
 
 - 손 조인트 순서: **XHAND default** = [thumb_bend, thumb_rota1, thumb_rota2, index_bend,
@@ -123,6 +155,9 @@ squeeze q를 사용한다. 빈 월드나 다른 손 자세로 재시도하지 �
 - 물체: `asset/object_mesh/BODex/DGN_2k/processed_data` (2397개), 선정 목록은
   `config/pickplace.yaml`의 `objects.codes_batch1`(10개) / `codes_batch2`(20개).
   안정 자세/스케일은 각 오브젝트의 `info/tabletop_{pose,scale}.json` 사용.
+  **자기 물체 추가**: `tools/import_object.py`로 같은 레이아웃을 만들어 `asset/object_mesh/custom/`
+  (`objects.extra_roots`)에 두고 `objects.scale_by_code` / `collision_by_code` / `codes_<set>`에
+  등록 — 절차·파일 의미·예시는 `docs/adding_objects.md`.
   batch2 선정 필터: `scale_preferred`(0.08)가 `tabletop_scale` 범위 안이라 클램핑이
   필요 없고, 선택된 안정 자세로 회전시킨 메시의 파지폭(수평 최소 변)이 3–9 cm,
   높이 ≤ 16 cm — 이 조건을 만족하는 1169개 중 batch1과 겹치지 않는 20개 카테고리에서
@@ -179,6 +214,18 @@ place 오차 중앙값 1.8 cm(0.5–7.0), 파지당 사이클 ~29 s, 씬당 계�
   궤적 자체가 다르다.
 - 실패 55건은 전부 `exec_failed`: `moved_early` 33, 파지 슬립 11, place 오차 초과 11.
   다양한 파지를 다 실행하니 아슬아슬한 것도 섞이며, 전부 `failed/` 아래로 분리된다.
+
+## 결과 — accessory 실물 식기 3종 (2026-08-29, run `accessory_20260829`, seed 11)
+
+사용자 메시(`/home/lee/Downloads/rb_xhand/accessory`, YCB bowl/mug/plate 스캔)를
+`tools/import_object.py`로 변환해 **실물 크기**(`objects.scale_by_code`)·`convexDecomposition`
+콜라이더로 실행한 첫 배치. 절차와 상세 수치는 `docs/adding_objects.md`.
+
+**bowl 10/20, mug 12/20, plate 4/50 성공** (성공 데모 26개, place 오차 중앙값 1.9–3.4 cm).
+bowl/mug는 에피소드 2개로 목표 10개를 채웠고, plate(높이 2.8 cm·지름 26 cm — `tabletop_scale`
+규약 밖)는 접근 중 림 접촉(`moved_early` 26)과 핀치 슬립(19)으로 낮다. 이 배치를 위해 추가한
+것: 플래너 lift 폴백(위 스테이지 절 참고; bowl은 19/20 시도가 폴백으로 계획됨), 복구 reset에
+콜라이더 근사 전달(없으면 convexHull로 재저작돼 bowl이 정착 실패 → `reset_drift`).
 
 ## 1차 batch1 실행에서 잡은 실패 패턴
 
