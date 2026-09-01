@@ -456,19 +456,44 @@ class PickPlacePlanner:
         arm4 = plan_arm(arm3[-1], transport_pose, key_qposes[2], world_table_only)
         if arm4 is None:
             return {'ok': False, 'reason': 'plan_s4_transport', 'status': self._last_status}
+        reason = audit_stage(
+            4, 'transport', arm3[-1], arm4,
+            key_qposes[2], key_qposes[2], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((4, arm4, key_qposes[2], key_qposes[2]))
 
-        arm5 = plan_arm(arm4[-1], lower_pose, key_qposes[2], None)
+        arm5 = plan_arm(
+            arm4[-1], lower_pose, key_qposes[2], world_table_only,
+            collision_activation_distance=near_table_activation)
         if arm5 is None:
             return {'ok': False, 'reason': 'plan_s5_lower', 'status': self._last_status}
+        reason = audit_stage(
+            5, 'lower', arm4[-1], arm5,
+            key_qposes[2], key_qposes[2], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((5, arm5, key_qposes[2], key_qposes[2]))
 
         n6 = 15
-        stages.append((6, np.tile(arm5[-1], (n6, 1)), key_qposes[2], key_qposes[0]))
+        arm6 = np.tile(arm5[-1], (n6, 1))
+        reason = audit_stage(
+            6, 'release', arm5[-1], arm6,
+            key_qposes[2], key_qposes[0], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
+        stages.append((6, arm6, key_qposes[2], key_qposes[0]))
 
-        arm7 = plan_arm(arm5[-1], retreat_pose, key_qposes[0], None)
+        arm7 = plan_arm(
+            arm5[-1], retreat_pose, key_qposes[0], world_table_only,
+            collision_activation_distance=near_table_activation)
         if arm7 is None:
             return {'ok': False, 'reason': 'plan_s7_retreat', 'status': self._last_status}
+        reason = audit_stage(
+            7, 'retreat', arm5[-1], arm7,
+            key_qposes[0], key_qposes[0], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason, 'status': 'collision'}
         stages.append((7, arm7, key_qposes[0], key_qposes[0]))
 
         arm_q, hand_q, stage_ids, stage_lengths = [], [], [], {}

@@ -189,6 +189,114 @@ class PickPlaceStagePolicyTest(unittest.TestCase):
         self.assertEqual(len(harness.plan_calls), 2)
         self.assertEqual([call['stage_id'] for call in harness.audit_calls], [0, 1])
 
+    def test_transport_uses_default_activation_and_audits_table_world(self):
+        harness = StagePolicyHarness()
+
+        result = harness.run()
+
+        self.assertTrue(result['ok'])
+        transport_plan = harness.plan_calls[3]
+        transport_audit = harness.audit_for(4)
+        self.assertIs(transport_plan['world'], harness.world_table_only)
+        self.assertIsNone(transport_plan['activation'])
+        self.assertIs(transport_audit['world'], harness.world_table_only)
+        np.testing.assert_allclose(
+            transport_audit['hand_q'],
+            np.tile(
+                harness.expected_key_qposes[2],
+                (len(transport_audit['hand_q']), 1),
+            ),
+        )
+
+    def test_lower_uses_near_table_activation_and_audits_table_world(self):
+        harness = StagePolicyHarness()
+
+        result = harness.run()
+
+        self.assertTrue(result['ok'])
+        lower_plan = harness.plan_calls[4]
+        lower_audit = harness.audit_for(5)
+        self.assertIs(lower_plan['world'], harness.world_table_only)
+        self.assertAlmostEqual(lower_plan['activation'], 0.001)
+        self.assertIs(lower_audit['world'], harness.world_table_only)
+        np.testing.assert_allclose(
+            lower_audit['hand_q'],
+            np.tile(
+                harness.expected_key_qposes[2],
+                (len(lower_audit['hand_q']), 1),
+            ),
+        )
+
+    def test_release_audits_stationary_arm_and_opening_hand(self):
+        harness = StagePolicyHarness()
+
+        result = harness.run()
+
+        self.assertTrue(result['ok'])
+        release_audit = harness.audit_for(6)
+        self.assertEqual(len(harness.plan_calls), 6)
+        self.assertIs(release_audit['world'], harness.world_table_only)
+        np.testing.assert_allclose(
+            release_audit['arm_q'],
+            np.tile(
+                release_audit['arm_q'][0],
+                (len(release_audit['arm_q']), 1),
+            ),
+        )
+        np.testing.assert_allclose(
+            release_audit['hand_q'][0], harness.expected_key_qposes[2])
+        np.testing.assert_allclose(
+            release_audit['hand_q'][-1], harness.expected_key_qposes[0])
+
+    def test_retreat_uses_near_table_activation_and_audits_table_world(self):
+        harness = StagePolicyHarness()
+
+        result = harness.run()
+
+        self.assertTrue(result['ok'])
+        retreat_plan = harness.plan_calls[5]
+        retreat_audit = harness.audit_for(7)
+        self.assertIs(retreat_plan['world'], harness.world_table_only)
+        self.assertAlmostEqual(retreat_plan['activation'], 0.001)
+        self.assertIs(retreat_audit['world'], harness.world_table_only)
+        np.testing.assert_allclose(
+            retreat_audit['hand_q'],
+            np.tile(
+                harness.expected_key_qposes[0],
+                (len(retreat_audit['hand_q']), 1),
+            ),
+        )
+
+    def test_release_audit_failure_rejects_before_retreat_planning(self):
+        reason = 'audit_s6_release_world_collision'
+        harness = StagePolicyHarness(audit_failure=(6, reason))
+
+        result = harness.run()
+
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['reason'], reason)
+        self.assertEqual(len(harness.plan_calls), 5)
+        self.assertEqual(
+            [call['stage_id'] for call in harness.audit_calls],
+            [0, 1, 2, 3, 4, 5, 6],
+        )
+
+    def test_stages_four_through_seven_never_use_an_empty_world(self):
+        harness = StagePolicyHarness()
+
+        result = harness.run()
+
+        self.assertTrue(result['ok'])
+        self.assertTrue(
+            all(call['world'] is not None for call in harness.plan_calls[3:]))
+        self.assertTrue(
+            all(
+                call['world'] is not None
+                for call in harness.audit_calls
+                if call['stage_id'] >= 4
+            )
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
