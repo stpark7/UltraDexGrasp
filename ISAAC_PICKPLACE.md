@@ -79,6 +79,12 @@ conda run -n bodex python planner/tools/validate_rb5_curobo.py  # VALIDATE_RB5 R
 | 6 | release | 정지 15스텝 | squeeze → 2/3-open |
 | 7 | retreat | +12 cm | open 유지 |
 
+approach는 테이블+물체 월드에서 한 번만 계획하고, close와 lift는 테이블 월드에서 1 mm
+활성거리로 한 번만 계획한다. squeeze를 포함한 stage 0–3은 실행할 팔6+손12 궤적을 최대 관절
+간격 0.02 rad로 조밀화해 테이블/물체 및 자기충돌을 다시 검사한다. lift는 계획과 실행 모두
+squeeze q를 사용한다. 빈 월드나 다른 손 자세로 재시도하지 않으며, 충돌 후보는 다음 grasp
+후보로 넘어간다.
+
 성공 = lifted(z 상승 >0.08 m) AND placed(최종 xy가 place_xy ±0.10 m, z가 초기 정착
 높이 ±0.06 m) AND 파지 전 물체 비이동.
 

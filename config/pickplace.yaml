@@ -34,6 +34,8 @@ planner:
   lift_height: 0.15
   place_hover: 0.02              # place 시 물체 바닥이 테이블 위에 뜨는 높이
   retreat_height: 0.12
+  near_table_collision_activation_distance: 0.001  # m; close/lift MotionGen margin
+  collision_audit_max_joint_step: 0.02             # rad; audit-only subdivision
 
 pickplace:
   # 오른팔 베이스(월드 원점, -90° yaw) 기준 도달 가능 영역 (bring-up 렌더로 튜닝)

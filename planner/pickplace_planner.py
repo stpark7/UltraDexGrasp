@@ -19,12 +19,18 @@
 스테이지: 0 approach(홈→pregrasp) / 1 close(pregrasp→grasp, 손 감김) / 2 squeeze /
 3 lift / 4 transport / 5 lower / 6 release / 7 retreat
 """
+from contextlib import nullcontext
 import json
 import os
 import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
+
+from planner.collision_policy import (
+    densify_joint_paths,
+    scoped_collision_activation_distance,
+)
 
 XHAND_RIGHT_DEFAULT_JOINT_ORDER = [
     'right_hand_thumb_bend_joint', 'right_hand_thumb_rota_joint1', 'right_hand_thumb_rota_joint2',
@@ -117,8 +123,9 @@ class PickPlacePlanner:
         self.motion_gen.warmup()
 
         cfg = self._robot_cfg_dict(lock_joints=None)  # 18-DoF 충돌 질의용
+        audit_activation = float(pcfg.get('near_table_collision_activation_distance', 0.001))
         rw_config = RobotWorldConfig.load_from_config(
-            cfg, dummy_world, collision_activation_distance=0.005)
+            cfg, dummy_world, collision_activation_distance=audit_activation)
         self.robot_world = RobotWorld(rw_config)
         self.robot_world.clear_world_cache()
         self.rw_hand_names = list(self.robot_world.kinematics.joint_names)[-12:]
@@ -137,6 +144,54 @@ class PickPlacePlanner:
         cfg = self._robot_cfg_dict(lock_joints=lock)
         robot_cfg = self.RobotConfig.from_dict(cfg, self.motion_gen.tensor_args)
         self.motion_gen.kinematics.update_kinematics_config(robot_cfg.kinematics.kinematics_config)
+
+    def _plan_arm_stage(self, start_q, goal_pq, hand_lock_q, world_dict,
+                        Pose, JointState, plan_cfg, WorldConfig,
+                        collision_activation_distance=None):
+        """Plan one six-DoF arm stage with an explicitly selected world and hand lock."""
+        torch = self.torch
+        self.motion_gen.reset(reset_seed=False)
+        self.motion_gen.clear_world_cache()
+        if world_dict is not None:
+            self.motion_gen.update_world(WorldConfig.from_dict(world_dict))
+        self._relock_motion_gen_hand(hand_lock_q)
+        start_np = np.asarray(start_q, dtype=np.float32)
+        start = JointState.from_position(torch.from_numpy(start_np).unsqueeze(0).cuda())
+        goal = Pose.from_list(np.asarray(goal_pq, dtype=float).tolist())
+        activation_scope = (
+            scoped_collision_activation_distance(
+                self.motion_gen, collision_activation_distance)
+            if collision_activation_distance is not None
+            else nullcontext()
+        )
+        with activation_scope:
+            res = self.motion_gen.plan_single(start, goal, plan_cfg)
+        if not bool(res.success):
+            return None
+        q = res.get_interpolated_plan().position.cpu().numpy()
+        return q[1:] if len(q) > 1 else q
+
+    def _audit_stage_path(self, stage_id, stage_name, arm_q, hand_q,
+                          world_dict, WorldConfig):
+        """Audit the actual moving arm+hand path against one non-empty world."""
+        if world_dict is None:
+            raise ValueError('world_dict is required for collision audit')
+        max_step = float(
+            self.config['planner'].get('collision_audit_max_joint_step', 0.02))
+        dense_arm, dense_hand = densify_joint_paths(arm_q, hand_q, max_step)
+
+        self.robot_world.clear_world_cache()
+        self.robot_world.update_world(WorldConfig.from_dict(world_dict))
+        hand_rw = dense_hand[:, self.hand_default_2_rw]
+        q18_np = np.concatenate([dense_arm, hand_rw], axis=-1).astype(np.float32)
+        q18 = self.tensor_args.to_device(self.torch.from_numpy(q18_np)).contiguous()
+        d_world, d_self = self.robot_world.get_world_self_collision_distance_from_joints(q18)
+        prefix = f'audit_s{stage_id}_{stage_name}'
+        if bool(self.torch.any(d_world > 0).item()):
+            return f'{prefix}_world_collision'
+        if bool(self.torch.any(d_self > 0).item()):
+            return f'{prefix}_self_collision'
+        return None
 
     # ---------- 메인 ----------
 
@@ -301,7 +356,6 @@ class PickPlacePlanner:
 
     def _plan_stages(self, ci, data_all, key_pose_base, start_arm_q, obj_pose_w, scene,
                      world_with_obj, world_table_only, Pose, JointState, MotionGenPlanConfig, WorldConfig):
-        torch = self.torch
         pcfg = self.config['planner']
         T_wb = np.array(scene['T_world_base']).reshape(4, 4)
         T_bw = np.linalg.inv(T_wb)
@@ -327,45 +381,62 @@ class PickPlacePlanner:
 
         plan_cfg = MotionGenPlanConfig(max_attempts=120, timeout=30.0, enable_graph_attempt=10, ik_fail_return=5)
 
-        def plan_arm(start_q, goal_pq, hand_lock_q, world_dict):
-            # rollout.py stage-0 순서: reset → clear_world_cache → update_world → 손 재잠금.
-            # world_dict=None이면 빈 월드(원본의 stage1-2 clear_world_cache 관행) — grasp/lower/
-            # retreat 목표는 잠긴 손가락이 테이블 활성거리(1 cm) 안이라 테이블 월드로는 전멸한다.
-            self.motion_gen.reset(reset_seed=False)
-            self.motion_gen.clear_world_cache()
-            if world_dict is not None:
-                self.motion_gen.update_world(WorldConfig.from_dict(world_dict))
-            self._relock_motion_gen_hand(hand_lock_q)
-            start = JointState.from_position(torch.from_numpy(np.asarray(start_q, dtype=np.float32)).unsqueeze(0).cuda())
-            res = self.motion_gen.plan_single(start, Pose.from_list(np.asarray(goal_pq, dtype=float).tolist()), plan_cfg)
-            if not bool(res.success):
-                return None
-            q = res.get_interpolated_plan().position.cpu().numpy()  # (T,6) @ 20 Hz
-            return q[1:] if len(q) > 1 else q
+        def plan_arm(start_q, goal_pq, hand_lock_q, world_dict,
+                     collision_activation_distance=None):
+            return self._plan_arm_stage(
+                start_q, goal_pq, hand_lock_q, world_dict,
+                Pose, JointState, plan_cfg, WorldConfig,
+                collision_activation_distance=collision_activation_distance)
+
+        def audit_stage(stage_id, stage_name, start_arm, arm, hand_start, hand_end,
+                        world_dict):
+            audit_arm = np.vstack([np.asarray(start_arm, dtype=float), arm])
+            audit_hand = np.linspace(hand_start, hand_end, len(arm) + 1)
+            return self._audit_stage_path(
+                stage_id, stage_name, audit_arm, audit_hand, world_dict, WorldConfig)
 
         stages = []  # (stage_id, arm (T,6), hand_target (12), hand_start (12))
         hand_home = XHAND_HOME.copy()
+        near_table_activation = float(
+            pcfg.get('near_table_collision_activation_distance', 0.001))
 
         arm0 = plan_arm(start_arm_q, pregrasp_pose, key_qposes[0], world_with_obj)
         if arm0 is None:
-            # pregrasp 목표가 활성거리 마진에 걸리면 테이블 단독 월드로 1회 폴백
-            # (후보는 이미 RobotWorld의 테이블+물체 충돌 필터를 통과함)
-            arm0 = plan_arm(start_arm_q, pregrasp_pose, key_qposes[0], world_table_only)
-        if arm0 is None:
             return {'ok': False, 'reason': 'plan_s0_approach'}
+        reason = audit_stage(
+            0, 'approach', start_arm_q, arm0, hand_home, key_qposes[0], world_with_obj)
+        if reason:
+            return {'ok': False, 'reason': reason}
         stages.append((0, arm0, hand_home, key_qposes[0]))
 
-        arm1 = plan_arm(arm0[-1], grasp_pose, key_qposes[0], None)
+        arm1 = plan_arm(
+            arm0[-1], grasp_pose, key_qposes[0], world_table_only,
+            collision_activation_distance=near_table_activation)
         if arm1 is None:
             return {'ok': False, 'reason': 'plan_s1_close'}
+        reason = audit_stage(
+            1, 'close', arm0[-1], arm1, key_qposes[0], key_qposes[1], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason}
         stages.append((1, arm1, key_qposes[0], key_qposes[1]))
 
         n2 = 12
-        stages.append((2, np.tile(arm1[-1], (n2, 1)), key_qposes[1], key_qposes[2]))
+        arm2 = np.tile(arm1[-1], (n2, 1))
+        reason = audit_stage(
+            2, 'squeeze', arm1[-1], arm2, key_qposes[1], key_qposes[2], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason}
+        stages.append((2, arm2, key_qposes[1], key_qposes[2]))
 
-        arm3 = plan_arm(arm1[-1], lift_pose, key_qposes[2], world_table_only)
+        arm3 = plan_arm(
+            arm1[-1], lift_pose, key_qposes[2], world_table_only,
+            collision_activation_distance=near_table_activation)
         if arm3 is None:
             return {'ok': False, 'reason': 'plan_s3_lift'}
+        reason = audit_stage(
+            3, 'lift', arm1[-1], arm3, key_qposes[2], key_qposes[2], world_table_only)
+        if reason:
+            return {'ok': False, 'reason': reason}
         stages.append((3, arm3, key_qposes[2], key_qposes[2]))
 
         arm4 = plan_arm(arm3[-1], transport_pose, key_qposes[2], world_table_only)
