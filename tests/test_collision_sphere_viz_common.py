@@ -2,6 +2,12 @@ import unittest
 
 import numpy as np
 
+from isaacexec.episode import STAGE_NAMES
+from planner.pickplace_planner import (
+    RB5_ARM_JOINT_ORDER,
+    XHAND_RIGHT_DEFAULT_JOINT_ORDER,
+)
+from planner.tools.export_rb5_collision_spheres import build_pickplace_payload
 from tools.collision_sphere_viz_common import (
     assemble_joint_frames,
     orbit_camera_poses,
@@ -11,6 +17,23 @@ from tools.collision_sphere_viz_common import (
 
 
 class CommonTest(unittest.TestCase):
+    def test_build_pickplace_payload_preserves_measured_frames(self):
+        trace = {
+            "arm_q": np.zeros((3, 6)),
+            "hand_q": np.ones((3, 12)),
+            "arm_joint_names": np.array(RB5_ARM_JOINT_ORDER),
+            "hand_joint_names": np.array(XHAND_RIGHT_DEFAULT_JOINT_ORDER),
+            "stage_ids": np.array([0, 1, 8]),
+            "object_pose": np.ones((3, 7)),
+            "stage_names": np.array(STAGE_NAMES),
+            "control_hz": np.array(20.0),
+        }
+        payload = build_pickplace_payload(
+            trace, RB5_ARM_JOINT_ORDER + XHAND_RIGHT_DEFAULT_JOINT_ORDER
+        )
+        self.assertEqual(payload["q"].shape, (3, 18))
+        np.testing.assert_array_equal(payload["source_indices"], [0, 1, 2])
+
     def test_assemble_joint_frames_uses_names(self):
         out = assemble_joint_frames(
             np.array([[1.0, 2.0]]),
