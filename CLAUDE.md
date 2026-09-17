@@ -74,7 +74,7 @@ conda activate ultradexgrasp && python rollout.py --hand 0 --object_scale_list '
 Pure-unit (no GPU, no Isaac), run in `bodex`:
 
 ```bash
-conda run -n bodex python -m unittest discover -s tests            # all (51 tests, <1 s)
+conda run -n bodex python -m unittest discover -s tests            # all (54 tests, <1 s)
 conda run -n bodex python -m unittest tests.test_collision_policy  # one module
 conda run -n bodex python -m unittest tests.test_pickplace_stage_policy.PickPlaceStagePolicyTest.test_close_uses_table_world_and_audits_actual_hand_motion
 RUN_CUROBO_GPU_REGRESSION=1 conda run -n bodex python -m unittest tests.test_recorded_bowl_collision_gpu

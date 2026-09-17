@@ -414,8 +414,9 @@ def check_tactile(gdir, ep, sid, issues, warnings, info):
                 + tac[..., 2:3] * layout.tan2[None]).sum(axis=2)                       # (N,5,3)
         err = np.linalg.norm(back - F, axis=-1)
         tol = 2e-3 + 2e-3 * fn                                                        # float32 저장 오차 여유
-        bad = err > tol
-        info['tactile_sum_err_max_N'] = round(float(err.max()), 5) if err.size else 0.0
+        # 항등은 접촉 프레임에서만 성립한다 — |F| < f_min 이면 촉각은 설계상 0 이고 fingertip_force 는 원값을 그대로 둔다
+        bad = (err > tol) & contact
+        info['tactile_sum_err_max_N'] = round(float(err[contact].max()), 5) if contact.any() else 0.0
         if bad.any():
             i, j = np.argwhere(bad)[0]
             issues.append(f'tactile Σ ≠ fingertip_force: {int(bad.sum())} (frame,finger) 초과, 예 frame {i} {names[j]} '
