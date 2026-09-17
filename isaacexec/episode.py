@@ -5,9 +5,24 @@
 worker.py(데이터 생성)와 tools/replay_episode.py(재생 검증)가 같은 함수를 쓰므로 두 경로의
 프레임 정렬·저장 형식이 어긋날 수 없다.
 
-프레임 규약: 인덱스 t 의 모든 값은 "명령 t 를 적용하고 물리 frame_skip 스텝을 돌린 직후"의 측정값.
-계획 T 스텝 + 정착 홀드(hold_steps, stage_id 8 'settle') 를 합쳐 N 프레임이며, trace/depth/영상의
-프레임 수는 전부 N 으로 같다(moved_early 로 조기 중단되면 N < T).
+프레임 규약(frame_convention = 'obs_before_action'): 인덱스 i 의 state/영상은 "명령 action[i] 를 넣기 직전"의
+측정값이다 — 즉 (state[i], action[i]) 가 그대로 정책의 (관측, 행동) 페어다. 그래서 루프는 캡처 → 스텝 순서로 돌고,
+마지막에 종단 관측 1행(stage 8, action 은 직전 명령 반복)을 더 남겨 마지막 명령의 결과도 기록한다.
+계획 T 스텝 + 정착 홀드(hold_steps, stage_id 8 'settle') + 종단 1행 = N 프레임이며, episode.npz / depth / 영상의
+프레임 수는 전부 N 으로 같다(moved_early 로 조기 중단되면 N < T+1).
+2026-09-16 이전 데이터는 규약이 반대('obs_after_action': i 가 action[i] 실행 '직후')이고 episode.npz 에
+frame_convention 키가 없다 — 그 데이터로 학습하려면 한 프레임 밀어서 써야 한다(datasets/README.md §3).
+
+속도 기준점(vel_reference = 'link_origin'): object_vel/wrist_vel/tcp_vel 의 선속도는 각 pose 와 '같은 점'
+(링크 원점 / 물체 메쉬 원점)에서 잰 값이다. PhysX 원값은 COM 기준이라 회전 중 pose 미분과 어긋나므로
+(실측 손목 0.19 m/s, 물체 운반 구간 중앙값 0.09 m/s) 기록 시 lin_vel_at_origin 으로 되돌린다.
+2026-09-16 이전 데이터는 COM 기준이고 vel_reference 키가 없다 — COM 위치도 기록돼 있지 않아 되돌릴 수 없다.
+각속도는 기준점과 무관해 두 규약이 같다.
+
+저장 형식 (에피소드 디렉터리 하나 = 데모 하나, datasets/README.md 참조):
+    episode.npz                  저차원 시계열 전부 (SPEC)
+    videos/<cam>.mp4             RGB (H.264, control_hz fps)
+    videos/<cam>_depth.npz       depth uint16 mm (DEPTH_SPEC)
 """
 import os
 import subprocess
@@ -15,58 +30,83 @@ import subprocess
 import numpy as np
 
 STAGE_NAMES = ['approach', 'close', 'squeeze', 'lift', 'transport', 'lower', 'release', 'retreat', 'settle']
+FRAME_CONVENTION = 'obs_before_action'  # episode.npz frame_convention 값 (없으면 구 규약 'obs_after_action')
+VEL_REFERENCE = 'link_origin'  # episode.npz vel_reference 값 (없으면 구 규약 'com' — PhysX 원값)
 STAGE_SETTLE = 8
 FINGER_NAMES = ['thumb', 'index', 'mid', 'ring', 'pinky']
 
-# trace.npz 스키마 — 키: (shape 설명, 단위, 프레임, 설명). N = 프레임 수. 자기서술용으로
-# run/trace_schema.json 에 그대로 기록되고, replay_episode --check 가 키 존재/모양을 대조한다.
-TRACE_SCHEMA = {
-    't':                        ['(N,)', 's', '-', '제어 스텝 시각 = (t+1)/control_hz'],
-    'stage_ids':                ['(N,)', '-', '-', '0..7 계획 스테이지, 8 = 계획 종료 후 정착 홀드 (stage_names 참조)'],
-    'stage_names':              ['(9,)', '-', '-', 'stage_ids 의 이름'],
-    'arm_joint_names':          ['(6,)', '-', '-', 'RB5 팔 관절 이름(canonical 순서)'],
-    'hand_joint_names':         ['(12,)', '-', '-', 'XHand 관절 이름(XHAND default 순서)'],
-    'arm_q_cmd':                ['(N,6)', 'rad', '-', '팔 관절 위치 명령 (plan.npz arm_q, 홀드 구간은 마지막 행 반복)'],
-    'hand_q_cmd':               ['(N,12)', 'rad', '-', '손 관절 위치 명령'],
-    'left_q_cmd':               ['(N,18)', 'rad', '-', '왼팔(팔6+손12) 위치 명령 = 홈 유지'],
-    'arm_q':                    ['(N,6)', 'rad', '-', '팔 관절 위치 측정'],
-    'arm_qd':                   ['(N,6)', 'rad/s', '-', '팔 관절 속도 측정'],
-    'arm_tau':                  ['(N,6)', 'N·m', '-', '팔 관절 토크 (PhysX measured joint effort, 드라이브+구속 합)'],
-    'hand_q':                   ['(N,12)', 'rad', '-', '손 관절 위치 측정'],
-    'hand_qd':                  ['(N,12)', 'rad/s', '-', '손 관절 속도 측정'],
-    'hand_tau':                 ['(N,12)', 'N·m', '-', '손 관절 토크 측정'],
-    'left_q':                   ['(N,18)', 'rad', '-', '왼팔 관절 위치 측정'],
-    'left_qd':                  ['(N,18)', 'rad/s', '-', '왼팔 관절 속도 측정'],
-    'object_pose':              ['(N,7)', 'm, quat wxyz', 'world', '물체 rigid body 원점 pose (원점 = simplified.obj 원점, 스케일 베이크)'],
-    'object_lin_vel':           ['(N,3)', 'm/s', 'world', '물체 선속도'],
-    'object_ang_vel':           ['(N,3)', 'rad/s', 'world', '물체 각속도'],
-    'wrist_pose':               ['(N,7)', 'm, quat wxyz', 'world', 'right_hand_link(cuRobo ee_link, 손 루트) pose'],
-    'wrist_lin_vel':            ['(N,3)', 'm/s', 'world', 'right_hand_link 선속도'],
-    'wrist_ang_vel':            ['(N,3)', 'rad/s', 'world', 'right_hand_link 각속도'],
-    'tcp_pose':                 ['(N,7)', 'm, quat wxyz', 'world', 'tcp 링크(RB5 플랜지, 손 마운트 부모) pose'],
-    'tcp_lin_vel':              ['(N,3)', 'm/s', 'world', 'tcp 선속도'],
-    'tcp_ang_vel':              ['(N,3)', 'rad/s', 'world', 'tcp 각속도'],
-    'wrist_wrench':             ['(N,6)', 'N, N·m', 'right_hand_link local', 'tcp→right_hand_link 고정조인트(attach_right_hand)를 통해 손에 전달되는 반력 [fx fy fz tx ty tz] = 손목 F/T 센서 등가 (로봇 링크 중력 off 이므로 중력 성분 없음)'],
-    'tcp_wrench':               ['(N,6)', 'N, N·m', 'tcp local', 'link6→tcp 고정조인트(tcp_joint) 반력 = 플랜지 F/T'],
-    'fingertip_contact_force':  ['(N,5,3)', 'N', 'world', '손가락별 원위지(link2 + tip) net contact force 합, 마지막 물리 서브스텝의 임펄스/physics_dt (*_tip 링크는 콜라이더가 없어 실질적으로 link2 접촉력; 테이블 접촉 포함)'],
-    'finger_names':             ['(5,)', '-', '-', 'fingertip_* 의 손가락 순서'],
-    'link_wrench':              ['(N,L,6)', 'N, N·m', 'link local', '오른팔 articulation 전 링크 incoming joint 반력 (link_names 순서; record.link_wrenches)'],
-    'link_names':               ['(L,)', '-', '-', 'link_wrench 행 순서 (PhysX body 순서)'],
-    'camera_names':             ['(C,)', '-', '-', '기록된 카메라 이름'],
-    'camera_pose_<cam>':        ['(N,7)', 'm, quat wxyz', 'world (Isaac "world" axes: +X forward, +Z up)', '카메라 pose (고정 카메라도 매 프레임 기록)'],
-    'camera_pose_ros_<cam>':    ['(N,7)', 'm, quat wxyz', 'world (ROS optical: +Z forward, +Y down)', '핀홀 역투영용 카메라 pose'],
-    'camera_intrinsics_<cam>':  ['(3,3)', 'px', '-', '핀홀 K'],
-    'camera_resolution_<cam>':  ['(2,)', 'px', '-', '(width, height)'],
-    'control_hz':               ['()', 'Hz', '-', '제어(기록) 주기'],
-    'physics_dt':               ['()', 's', '-', '물리 스텝'],
-    'frame_skip':               ['()', '-', '-', '제어 스텝당 물리 스텝 수'],
+# episode.npz 스키마 — 키: (shape, 단위, 프레임, 설명). T = 프레임 수. 측정값은 전부 float32.
+# run/schema.json 에 그대로 기록되고, tools/replay_episode --check-only 가 키 존재/모양을 대조한다.
+# 순서 = 데이터셋 요구 항목 순서: 공통 → 행동/상태 → 위치 → 속도 → 힘/토크 → 카메라 → 이름/상수.
+SPEC = {
+    'timestamp':        ['(T,)', 's', '-', '프레임 시각 = i/control_hz (0부터). 인덱스 i 의 state/영상은 명령 action[i] 를 넣기 직전의 측정 (frame_convention)'],
+    'stage_id':         ['(T,)', '-', '-', '0..7 계획 스테이지, 8 = 계획 종료 후 정착 홀드 (stage_names 참조)'],
+    'action':           ['(T,18)', 'rad', '-', '관절 위치 명령 = 팔 6 ‖ 손 12 (state_names 순서). 프레임 i 의 관측을 보고 낸 명령 = BC 정답. 정착 홀드·마지막 종단 행은 마지막 계획 행 반복(종단 행은 관측 전용)'],
+    'state':            ['(T,18)', 'rad', '-', '관절 위치 측정 = 팔 6 ‖ 손 12 (정책용 proprioception). action[i] 를 넣기 직전 값'],
+    'object_pose':      ['(T,7)', 'm, quat wxyz', 'world', '물체 rigid body 원점 pose (원점 = simplified.obj 원점, 스케일 베이크)'],
+    'arm_q':            ['(T,6)', 'rad', '-', 'RB5 팔 관절 위치 측정 (arm_joint_names 순서)'],
+    'wrist_pose':       ['(T,7)', 'm, quat wxyz', 'world', 'right_hand_link(손 루트, cuRobo ee_link) pose'],
+    'hand_q':           ['(T,12)', 'rad', '-', 'XHand 관절 위치 측정 (hand_joint_names 순서)'],
+    'tcp_pose':         ['(T,7)', 'm, quat wxyz', 'world', 'tcp 링크(RB5 플랜지, 손 마운트 부모) pose'],
+    'left_q':           ['(T,18)', 'rad', '-', '왼팔(팔6+손12) 관절 위치 측정 (홈 유지)'],
+    'left_action':      ['(T,18)', 'rad', '-', '왼팔 관절 위치 명령 = 홈'],
+    'object_vel':       ['(T,6)', 'm/s, rad/s', 'world', '물체 [선속도 3, 각속도 3] (PhysX 순간 속도). 선속도 기준점 = object_pose 와 같은 메쉬 원점 (vel_reference)'],
+    'hand_qd':          ['(T,12)', 'rad/s', '-', '손 관절 속도 측정'],
+    'arm_qd':           ['(T,6)', 'rad/s', '-', '팔 관절 속도 측정 (열 3:6 = wrist1~3 손목 관절 각속도)'],
+    'wrist_vel':        ['(T,6)', 'm/s, rad/s', 'world', 'right_hand_link [선속도 3, 각속도 3]. 선속도 기준점 = wrist_pose 와 같은 링크 원점 (vel_reference)'],
+    'tcp_vel':          ['(T,6)', 'm/s, rad/s', 'world', 'tcp 링크 [선속도 3, 각속도 3]. 선속도 기준점 = tcp_pose 와 같은 링크 원점 (vel_reference)'],
+    'left_qd':          ['(T,18)', 'rad/s', '-', '왼팔 관절 속도 측정'],
+    'wrist_wrench':     ['(T,6)', 'N, N·m', 'right_hand_link local', 'tcp→right_hand_link 고정조인트(attach_right_hand) 반력 [fx fy fz tx ty tz] = 손목 F/T 센서 등가. 부호 = 부모(tcp)가 자식(손)에 가하는 힘·토크, 기준점은 자식 링크 원점. 중력 on 이면 정지 시 |f| = 손 질량·g (robot_cfg.right_arm.hand_mass_kg)'],
+    'tcp_wrench':       ['(T,6)', 'N, N·m', 'tcp local', 'link6→tcp 고정조인트(tcp_joint) 반력 = 플랜지 F/T. wrist_wrench 와 같은 규약이며 지탱 질량은 손 + tcp(F/T 커플러) = robot_cfg.right_arm.wrench_frame.tcp_supported_mass_kg'],
+    'fingertip_force':  ['(T,5,3)', 'N', 'world', '손가락별 원위지(link2 + tip) net contact force 합 (finger_names 순서; 물체뿐 아니라 테이블 접촉도 포함)'],
+    'arm_tau':          ['(T,6)', 'N·m', '-', '팔 관절 토크 (PhysX measured joint effort, 드라이브+중력보상+구속 합). 중력 on 이면 정지 시 arm_tau ≈ arm_tau_ff'],
+    'hand_tau':         ['(T,12)', 'N·m', '-', '손 관절 토크 측정'],
+    'arm_tau_ff':       ['(T,6)', 'N·m', '-', '(선택, sim.gravity.compensation=feedforward) 팔 중력보상 피드포워드 토크 = 마지막 물리 서브스텝의 PhysX generalized gravity force'],
+    'hand_tau_ff':      ['(T,12)', 'N·m', '-', '(선택) 손 중력보상 피드포워드 토크'],
+    'camera_pose_<cam>': ['(T,7)', 'm, quat wxyz', 'world (ROS optical: +Z forward, +Y down)', '카메라 pose, 매 프레임 (핀홀 역투영용; 고정 카메라도 기록)'],
+    'link_wrench':      ['(T,L,6)', 'N, N·m', 'link local', '(선택, record.link_wrenches) 오른팔 articulation 전 링크 incoming joint 반력 (link_names 순서)'],
+    'stage_names':      ['(9,)', '-', '-', 'stage_id 의 이름'],
+    'finger_names':     ['(5,)', '-', '-', 'fingertip_force 의 손가락 순서'],
+    'arm_joint_names':  ['(6,)', '-', '-', 'RB5 팔 관절 이름(canonical 순서)'],
+    'hand_joint_names': ['(12,)', '-', '-', 'XHand 관절 이름(XHAND default 순서)'],
+    'state_names':      ['(18,)', '-', '-', 'action/state/left_* 의 열 이름 = arm_joint_names + hand_joint_names'],
+    'camera_names':     ['(C,)', '-', '-', '기록된 카메라 이름 (videos/<cam>.mp4, videos/<cam>_depth.npz, camera_*_<cam>)'],
+    'link_names':       ['(L,)', '-', '-', '(선택) link_wrench 행 순서 (PhysX body 순서)'],
+    'camera_intrinsics_<cam>': ['(3,3)', 'px', '-', '핀홀 K'],
+    'camera_resolution_<cam>': ['(2,)', 'px', '-', '(width, height)'],
+    'control_hz':       ['()', 'Hz', '-', '제어(기록) 주기'],
+    'physics_dt':       ['()', 's', '-', '물리 스텝'],
+    'frame_skip':       ['()', '-', '-', '제어 스텝당 물리 스텝 수'],
+    'frame_convention': ['()', '-', '-', "프레임 정렬 규약. 'obs_before_action' = state/영상 i 는 action[i] 를 넣기 직전의 관측(2026-09-16~). 이 키가 없는 구 데이터는 'obs_after_action' = i 가 action[i] 실행 직후"],
+    'vel_reference':    ['()', '-', '-', "object_vel/wrist_vel/tcp_vel 선속도의 기준점. 'link_origin' = 각 pose 와 같은 점(링크 원점/메쉬 원점, 2026-09-16~). 이 키가 없는 구 데이터는 'com' = PhysX 원값(COM 기준)이라 pose 미분과 어긋난다 — 되돌리려면 robot_cfg.right_arm.vel_frame.com_local / meta.object_physics.com_mesh_origin 로 v_com = v_origin + w x (R @ com_local)"],
+}
+# 설정에 따라 없을 수 있는 키 (record.link_wrenches / record.fingertip_contact_forces / sim.gravity.compensation)
+# frame_convention 은 2026-09-16 부터 기록 — 구 데이터엔 없으므로 필수에서 뺀다
+OPTIONAL_KEYS = ('link_wrench', 'link_names', 'fingertip_force', 'arm_tau_ff', 'hand_tau_ff', 'frame_convention',
+                 'vel_reference')
+
+DEPTH_SPEC = {  # videos/<cam>_depth.npz
+    'depth':       ['(T,H,W)', 'mm (uint16)', 'camera', 'distance_to_image_plane. 0 = 무효/클리핑 밖'],
+    'depth_scale': ['()', 'm/unit', '-', '0.001'],
+    'depth_max_m': ['()', 'm', '-', '이 거리 이상은 0 으로 기록'],
 }
 
-DEPTH_SCHEMA = {
-    'depth_mm_<cam>': ['(N,H,W)', 'mm (uint16)', 'camera', 'distance_to_image_plane. 0 = 무효/클리핑 밖'],
-    'depth_scale':    ['()', 'm/unit', '-', '0.001'],
-    'depth_max_m':    ['()', 'm', '-', '이 거리 이상은 0 으로 기록'],
-}
+
+def lin_vel_at_origin(v_com, ang_vel, quat_wxyz, com_local):
+    """PhysX 선속도(COM 기준) → 바디 원점 기준: v_origin = v_com - w x (R(q) @ com_local).
+
+    PhysX/Isaac 은 pose 를 바디 원점(prim xform = 링크 원점 / 물체 메쉬 원점)으로 주면서 선속도는
+    COM 기준으로 준다(omni.physics.tensors: "the linear component is reported with respect to the
+    center of mass"). 두 점이 떨어져 있으면 회전 중 속도가 |w||r| 만큼 달라 pose 미분과 어긋나므로,
+    기록 시점에 pose 와 같은 점으로 되돌린다(vel_reference = 'link_origin').
+    각속도는 강체 어느 점에서 재도 같아 변환이 필요 없다. 역변환은 부호만 뒤집으면 된다.
+    """
+    q = np.asarray(quat_wxyz, dtype=np.float64)
+    r = np.asarray(com_local, dtype=np.float64)
+    qv = q[1:]
+    t = 2.0 * np.cross(qv, r)
+    r_world = r + q[0] * t + np.cross(qv, t)   # R(q) @ com_local
+    return np.asarray(v_com, dtype=np.float64) - np.cross(np.asarray(ang_vel, dtype=np.float64), r_world)
 
 
 def save_video(images, path, fps=20):
@@ -82,7 +122,7 @@ def save_video(images, path, fps=20):
 
 
 class EpisodeRecorder:
-    """한 에피소드의 프레임별 상태를 버퍼에 모았다가 trace.npz / depth.npz / 영상으로 저장."""
+    """한 에피소드의 프레임별 상태를 버퍼에 모았다가 episode.npz / videos/ 로 저장."""
 
     def __init__(self, env, record_cfg=None):
         self.env = env
@@ -90,7 +130,7 @@ class EpisodeRecorder:
         self.buf = {}
         self.rgb = {cam: [] for cam in env.rgb_cameras}
         self.depth = {cam: [] for cam in env.depth_cameras}
-        self.link_wrenches = bool(self.cfg.get('link_wrenches', True))
+        self.link_wrenches = bool(self.cfg.get('link_wrenches', False))
         self.depth_max_m = float(self.cfg.get('depth_max_m', 5.0))
 
     def __len__(self):
@@ -117,50 +157,89 @@ class EpisodeRecorder:
         return self.buf[key][-1]
 
     def arrays(self):
-        out = {k: np.stack(v) for k, v in self.buf.items()}
+        """버퍼(env.get_state 키) → SPEC 키의 배열 dict. 측정값은 float32."""
+        b = {k: np.stack(v) for k, v in self.buf.items()}
         N = len(self)
-        out['t'] = (np.arange(N, dtype=np.float64) + 1) / self.env.control_hz
-        out['stage_names'] = np.array(STAGE_NAMES)
-        out['finger_names'] = np.array(FINGER_NAMES)
-        out['link_names'] = np.array(self.env.right_body_names)
-        out['arm_joint_names'] = np.array(self.env.arm_joint_names)
-        out['hand_joint_names'] = np.array(self.env.hand_joint_names)
-        out['camera_names'] = np.array(list(self.env.cameras.keys()))
+
+        def f32(key):
+            return np.asarray(b[key], dtype=np.float32)
+
+        def cat(*keys):
+            return np.concatenate([f32(k) for k in keys], axis=-1)
+
+        out = {
+            'timestamp': np.arange(N, dtype=np.float64) / self.env.control_hz,
+            'stage_id': b['stage_ids'].astype(np.int64),
+            'action': cat('arm_q_cmd', 'hand_q_cmd'),
+            'state': cat('arm_q', 'hand_q'),
+            'object_pose': f32('object_pose'),
+            'arm_q': f32('arm_q'),
+            'wrist_pose': f32('wrist_pose'),
+            'hand_q': f32('hand_q'),
+            'tcp_pose': f32('tcp_pose'),
+            'left_q': f32('left_q'),
+            'left_action': f32('left_q_cmd'),
+            'object_vel': cat('object_lin_vel', 'object_ang_vel'),
+            'hand_qd': f32('hand_qd'),
+            'arm_qd': f32('arm_qd'),
+            'wrist_vel': cat('wrist_lin_vel', 'wrist_ang_vel'),
+            'tcp_vel': cat('tcp_lin_vel', 'tcp_ang_vel'),
+            'left_qd': f32('left_qd'),
+            'wrist_wrench': f32('wrist_wrench'),
+            'tcp_wrench': f32('tcp_wrench'),
+            'arm_tau': f32('arm_tau'),
+            'hand_tau': f32('hand_tau'),
+        }
+        for key in ('arm_tau_ff', 'hand_tau_ff'):
+            if key in b:
+                out[key] = f32(key)
+        if 'fingertip_contact_force' in b:
+            out['fingertip_force'] = f32('fingertip_contact_force')
+        if 'link_wrench' in b:
+            out['link_wrench'] = f32('link_wrench')
+            out['link_names'] = np.array(self.env.right_body_names)
         for cam in self.env.cameras:
+            out[f'camera_pose_{cam}'] = f32(f'camera_pose_ros_{cam}')
             out[f'camera_intrinsics_{cam}'] = self.env.get_camera_intrinsics(cam)
             out[f'camera_resolution_{cam}'] = np.array(self.env.get_camera_resolution(cam), dtype=np.int64)
+        out['stage_names'] = np.array(STAGE_NAMES)
+        out['finger_names'] = np.array(FINGER_NAMES)
+        out['arm_joint_names'] = np.array(self.env.arm_joint_names)
+        out['hand_joint_names'] = np.array(self.env.hand_joint_names)
+        out['state_names'] = np.array(list(self.env.arm_joint_names) + list(self.env.hand_joint_names))
+        out['camera_names'] = np.array(list(self.env.cameras.keys()))
         out['control_hz'] = np.float64(self.env.control_hz)
         out['physics_dt'] = np.float64(self.env.timestep)
         out['frame_skip'] = np.int64(self.env.frame_skip)
+        out['frame_convention'] = np.array(FRAME_CONVENTION)
+        out['vel_reference'] = np.array(VEL_REFERENCE)
         return out
 
-    def save(self, out_dir, trace_name='trace.npz', primary_video_path=None, fps=20):
-        """저장 후 {상대 파일명: 종류} dict 반환. primary 카메라 영상은 primary_video_path(호출자가 이름 결정),
-        나머지 카메라는 out_dir/rgb_<cam>.mp4. record.rgb_npz 면 rgb_<cam>.npz(무손실)도 남긴다."""
+    def save(self, out_dir, fps=20):
+        """out_dir/episode.npz + out_dir/videos/{<cam>.mp4, <cam>_depth.npz[, <cam>_rgb.npz]} 저장.
+        반환: {상대 파일명: 종류} dict (meta.json 'files')."""
         files = {}
         if len(self) == 0:
             return files
-        np.savez(os.path.join(out_dir, trace_name), **self.arrays())
-        files[trace_name] = 'trace'
-        primary = self.env.primary_camera
+        os.makedirs(out_dir, exist_ok=True)
+        np.savez_compressed(os.path.join(out_dir, 'episode.npz'), **self.arrays())
+        files['episode.npz'] = 'episode'
+        vdir = os.path.join(out_dir, 'videos')
+        os.makedirs(vdir, exist_ok=True)
         for cam, frames in self.rgb.items():
             if not frames:
                 continue
-            if cam == primary and primary_video_path:
-                path = primary_video_path
-            else:
-                path = os.path.join(out_dir, f'rgb_{cam}.mp4')
-            save_video(frames, path, fps=fps)
-            files[os.path.basename(path)] = f'rgb:{cam}'
+            save_video(frames, os.path.join(vdir, f'{cam}.mp4'), fps=fps)
+            files[f'videos/{cam}.mp4'] = f'rgb:{cam}'
             if self.cfg.get('rgb_npz', False):
-                np.savez_compressed(os.path.join(out_dir, f'rgb_{cam}.npz'), rgb=np.stack(frames))
-                files[f'rgb_{cam}.npz'] = f'rgb_lossless:{cam}'
-        if any(self.depth.values()):
-            d = {f'depth_mm_{cam}': np.stack(frames) for cam, frames in self.depth.items() if frames}
-            d['depth_scale'] = np.float64(0.001)
-            d['depth_max_m'] = np.float64(self.depth_max_m)
-            np.savez_compressed(os.path.join(out_dir, 'depth.npz'), **d)
-            files['depth.npz'] = 'depth'
+                np.savez_compressed(os.path.join(vdir, f'{cam}_rgb.npz'), rgb=np.stack(frames))
+                files[f'videos/{cam}_rgb.npz'] = f'rgb_lossless:{cam}'
+        for cam, frames in self.depth.items():
+            if not frames:
+                continue
+            np.savez_compressed(os.path.join(vdir, f'{cam}_depth.npz'), depth=np.stack(frames),
+                                depth_scale=np.float64(0.001), depth_max_m=np.float64(self.depth_max_m))
+            files[f'videos/{cam}_depth.npz'] = f'depth:{cam}'
         return files
 
 
@@ -168,43 +247,55 @@ def execute_plan(env, left_q, arm_q, hand_q, stage_ids, record_cfg=None, hold_st
                  early_stop_stage=1, check_moved=True):
     """plan 을 한 스텝씩 실행하며 기록. 반환 (recorder, info).
 
+    프레임 i = (명령 action[i] 를 넣기 '직전'의 상태·영상, 그 명령) 이 되도록 캡처 → 스텝 순서로 돈다
+    (frame_convention = 'obs_before_action', 모듈 docstring 참조). env.step 이 스텝 끝에 render 하므로
+    다음 루프 머리에서 읽는 프레임은 이미 렌더된 '명령 직전' 화면이다 — 렌더 횟수는 늘지 않는다.
+    리셋 직후 첫 프레임은 worker.do_reset / replay 가 reset 뒤 10회 렌더해 둔 것을 읽는다.
+
     info: moved_early, max_z_rise, obj0(초기 pose), final(최종 pose), steps_executed(계획 스텝 수).
+    max_z_rise/final 은 기록된 프레임에서 뽑으므로 episode.npz 와 정확히 일치한다(replay 검증이 대조).
     stage_id <= early_stop_stage 구간에서 물체가 움직이면(check_object_moved) 즉시 중단(홀드 없음).
     """
     T = len(arm_q)
     rec = EpisodeRecorder(env, record_cfg)
     obj0 = env.get_object_pose()
     moved_early = False
-    max_z_rise = 0.0
     steps = 0
+    last = T - 1  # 마지막으로 실행한 계획 스텝 (조기 중단 시 그 지점)
     for t in range(T):
-        action = np.concatenate([left_q, arm_q[t], hand_q[t]])
-        env.step(action, render=True)
-        st = rec.capture(left_q, arm_q[t], hand_q[t], int(stage_ids[t]))
-        steps = t + 1
-        max_z_rise = max(max_z_rise, float(st['object_pose'][2] - obj0[2]))
+        rec.capture(left_q, arm_q[t], hand_q[t], int(stage_ids[t]))
+        env.step(np.concatenate([left_q, arm_q[t], hand_q[t]]), render=True)
+        steps, last = t + 1, t
         if check_moved and stage_ids[t] <= early_stop_stage and env.check_object_moved():
             moved_early = True
             break
     if not moved_early:
         # 마지막 액션 유지 — 릴리즈된 물체 정착
         for _ in range(hold_steps):
-            action = np.concatenate([left_q, arm_q[-1], hand_q[-1]])
-            env.step(action, render=True)
-            rec.capture(left_q, arm_q[-1], hand_q[-1], STAGE_SETTLE)
-    final = env.get_object_pose()
+            rec.capture(left_q, arm_q[last], hand_q[last], STAGE_SETTLE)
+            env.step(np.concatenate([left_q, arm_q[last], hand_q[last]]), render=True)
+    # 종단 관측 — 마지막 명령의 결과. action 은 직전 명령의 반복이라 이 행은 학습 페어로 쓰지 않는다
+    rec.capture(left_q, arm_q[last], hand_q[last], STAGE_SETTLE)
+    z = np.stack(rec.buf['object_pose'])[:, 2].astype(np.float64)
+    max_z_rise = float((z - z[0]).max())
+    final = np.asarray(rec.last('object_pose'), dtype=np.float64)
     return rec, {'moved_early': moved_early, 'max_z_rise': max_z_rise, 'obj0': obj0,
                  'final': final, 'steps_executed': steps}
 
 
 def judge(info, place_xy, ppcfg):
+    """성공 = lifted ∧ placed ∧ ¬moved_early ∧ z_rise_ok.
+    z_rise_ok: 물체가 max_z_rise_success(기본 0.5 m) 보다 높이 튀면 물리 폭발(접촉 불안정)로 보고 실패 처리 —
+    계획 lift 높이는 0.15 m 라 정상 데모는 0.25 m 를 넘지 않는다."""
     final, obj0 = info['final'], info['obj0']
     place_xy = np.asarray(place_xy, dtype=float)
     lifted = bool(info['max_z_rise'] > ppcfg['lift_success_thresh'])
     placed = bool(np.linalg.norm(final[:2] - place_xy) < ppcfg['place_tol_xy'] and abs(final[2] - obj0[2]) < 0.06)
-    success = bool(lifted and placed and not info['moved_early'])
+    z_rise_ok = bool(info['max_z_rise'] <= ppcfg.get('max_z_rise_success', 0.5))
+    success = bool(lifted and placed and not info['moved_early'] and z_rise_ok)
     return {'success': success, 'lifted': lifted, 'placed': placed,
-            'moved_early': bool(info['moved_early']), 'max_z_rise': float(info['max_z_rise']),
+            'moved_early': bool(info['moved_early']), 'z_rise_ok': z_rise_ok,
+            'max_z_rise': float(info['max_z_rise']),
             'final_object_pose': np.asarray(final).tolist(),
             'place_err_xy': float(np.linalg.norm(final[:2] - place_xy)),
             'steps_executed': int(info['steps_executed'])}

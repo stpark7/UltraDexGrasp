@@ -10,7 +10,7 @@ pick-and-place(8단계)로 확장한 것. 오른팔 단독 사용.
 driver.py (오케스트레이터, 아무 python)
  ├─ isaacexec/worker.py   [conda env: isaac601, Isaac Sim 6.0.1]
  │    씬 로드 → 물체 스폰/정착 → 상태 보고 → 궤적 실행(20 Hz 위치제어, 240 Hz 물리)
- │    → head_camera MP4 + trace NPZ + 성공 판정
+ │    → videos/<cam>.mp4 + episode.npz + 성공 판정 → 데이터셋 폴더(datasets/raw/<run>)
  └─ planner/worker.py     [conda env: bodex, py3.10 + BODex + cuRobo]
       BODex fc_right 파지 합성 → IK/충돌 필터 → cuRobo 8-스테이지 계획 → plan NPZ
 ```
@@ -49,14 +49,13 @@ python3 driver.py --objects core_can_10c9a321485711a88051229d056d81db   # 임의
 - `run.successes_per_object`는 **성공 데모(파지) 누적 수**다(기본 10). 한 에피소드에서
   10개를 다 채우면 그 오브젝트는 에피소드 1회로 끝나고, 모자라면 다음 씬에서 더 채운다.
 
-산출물: `outputs/pickplace/<run_name>/<object>/epNN/meta.json` (씬 단위 메타) +
-`.../epNN/gKK/{plan.npz, demo_*_True.mp4, trace.npz, meta.json}` (파지 단위) +
-`summary.json`.
+산출물: 데이터셋 `datasets/raw/<run_name>/<object>/epNN/gKK/{meta.json, episode.npz, videos/}` (파지 단위) +
+작업 폴더 `outputs/pickplace/<run_name>/{summary.json, meta/<object>/epNN/[gKK/]{meta.json, plan.npz}}`.
 
-**성공 데모만 `<object>/epNN/gKK/` 에 남는다.** 실패한 파지는 산출물 전체(영상 포함)가
-`<run_name>/failed/<object>/epNN/gKK/` 로 이동한다 — 디버깅용으로 보존하되 데이터 글롭에는
-섞이지 않게. 따라서 학습 데이터는 `outputs/pickplace/<run_name>/*/ep*/g*/demo_*.mp4` 로
-바로 뽑을 수 있고, `failed/` 는 한 단계 더 깊어 이 글롭에 걸리지 않는다.
+**성공 데모만 데이터셋 폴더 `datasets/raw/<run_name>/<object>/epNN/gKK/` 에 남는다.** 실패한 파지는 산출물
+전체(영상 포함)가 작업 폴더 `outputs/pickplace/<run_name>/failed/<object>/epNN/gKK/` 로 이동한다 — 디버깅용으로
+보존하되 데이터셋에는 섞이지 않게. 따라서 학습 데이터는 `datasets/raw/<run_name>/*/ep*/g*/episode.npz` 글롭이나
+`episodes.csv` 로 바로 뽑을 수 있다.
 실패 사유는 `summary.json`의 `grasp_results` 와 각 `meta.json`의 `result` 필드
 (`plan_failed:<stage>` / `exec_failed` / `reset_drift` / `reset_failed`) 참조.
 파지 단위 `meta.json`의 `plan` 에는 그 파지의 랭크·SE(3) 거리·world 파지 포즈가 들어간다.
@@ -89,36 +88,63 @@ squeeze q를 사용한다. 빈 월드나 다른 손 자세로 재시도하지 �
 성공 = lifted(z 상승 >0.08 m) AND placed(최종 xy가 place_xy ±0.10 m, z가 초기 정착
 높이 ±0.06 m) AND 파지 전 물체 비이동.
 
-## 에피소드 데이터 기록 (2026-08-29)
+## 에피소드 데이터 기록 (2026-08-29, 형식 개편 2026-09-02)
 
 `isaacexec/episode.py`(기록기 + 실행 루프, Isaac 무관 numpy)와 `PickPlaceEnv.get_state()`가 매 제어
-스텝(20 Hz)마다 아래를 기록한다. 스키마는 `TRACE_SCHEMA`(→ run 의 `trace_schema.json`), 항목별 대응표는
-`docs/how_ultradexgrasp_works.md` §7.
+스텝(20 Hz)마다 기록한다. **스키마·파일 배치·규약은 `datasets/README.md` 가 단일 출처**이고 코드 쪽 정의는
+`isaacexec/episode.py::SPEC`(→ run 의 `schema.json`).
 
-- 관절: 팔6/손12 위치·속도·토크(`get_measured_joint_efforts`) + 명령, 왼팔 18 측정/명령.
-- 링크: 물체·`right_hand_link`(손목)·`tcp`(플랜지) pose + 선/각속도.
+- 폴더: driver 가 작업 폴더(`run.out_dir`: rpc/·로그·failed/·summary.json·meta/)와 데이터셋 폴더
+  (`run.dataset_dir`: 성공 데모 + config/robot_cfg/schema/episodes.csv/assets)를 나눠 쓴다. 데이터셋 폴더엔
+  실패도, 학습에 안 쓰는 것(수율 집계·진단 meta·계획 원본·검증 리포트)도 없다.
+- 에피소드 디렉터리 = `meta.json` + `episode.npz`(float32 시계열, `action`/`state` 18차원 = 팔6‖손12, 물체·손목·tcp
+  pose/속도, 관절 속도·토크, `wrist_wrench`/`tcp_wrench`, `fingertip_force`, `camera_pose_<cam>`, `stage_id`, 이름 목록) +
+  `videos/<cam>.mp4` + `videos/<cam>_depth.npz`(uint16 mm). 계획 원본 `plan.npz` 는 명령이 `action` 과 겹쳐
+  데이터셋에 안 남기고 작업 폴더 `meta/` 로 옮긴다(2026-09-03).
+- 프레임 정렬(2026-09-16 변경): `execute_plan` 은 **캡처 → 스텝** 순서로 돌아, 프레임 `i` 의 state/영상이
+  `action[i]` 를 넣기 **직전**의 관측이다(`frame_convention: 'obs_before_action'`, episode.npz·schema.json 에 기록).
+  `(state[i], action[i])` 가 곧 BC 페어라 학습 쪽에서 shift 가 필요 없고, 종전에 없던 "첫 명령 직전" 관측이 0 프레임으로
+  들어온다. 루프 끝에 종단 관측 1행(stage 8, action 은 직전 명령 반복)을 더 기록하므로 `T` 가 1 늘었다.
+  `env.step` 이 스텝 끝에서 렌더하고 reset 직후에도 10회 렌더하므로 **렌더 비용은 그대로**다. 구 데이터는
+  키가 없어 `'obs_after_action'` 으로 간주되며, `replay_episode` 가 자동 감지해 한 프레임 밀어 대조한다
+  (구 run 의 `schema.json` 에도 마커를 넣어 뒀다). 변환기는 만들지 않고 새 run 부터 적용.
 - F/T: `get_measured_joint_forces()` (39 링크 incoming joint 반력, 링크 로컬). `wrist_wrench` =
-  `attach_right_hand` 고정조인트 행, `tcp_wrench` = `tcp_joint` 행. **별도 센서 프림 없음.** 로봇 중력이
-  꺼져 있어 자중 성분은 없다(정지 시 정확히 0, lift 중엔 물체 무게+관성만). close 단계는 빈 월드로 계획하므로
-  손가락이 테이블을 누르는 데모가 있고, 그때 손목 반력이 100~230 N 으로 0.3 s 정도 지속된다(rec_smoke g00:
-  엄지 원위지가 테이블에 1 cm 박히고 thumb_rota_joint2 가 하한 -10° 를 넘어 -27° 까지 밀림; 팔 토크 60 N·m 로
-  정역학 일치). 실물이면 하드웨어 컴플라이언스로 훨씬 작게 찍힐 힘이라, 데이터 필터링 지표로 쓸 수 있다
-  (`replay_episode --check-only` 의 `wrist_force_max_N`).
-- 손끝: `RigidPrim(track_contact_forces=True)` 로 손가락 원위지 link2+tip net contact force(월드).
+  `attach_right_hand` 고정조인트 행, `tcp_wrench` = `tcp_joint` 행. **별도 센서 프림 없음.** 두 조인트 모두
+  `localPos1=0`/`localRot1=identity` 라 PhysX 값(자식 body 프레임·링크 원점 기준)이 곧 조인트 프레임 wrench —
+  앵커 이동/회전이 필요 없다(IsaacLab `joint_wrench/kernels.py` 대조). 오른팔 중력이 켜져 있어 자중이 포함된다
+  (정지 시 wrist 10.9339 N = 1.1146 kg·g, tcp 14.3346 N = (1.1146+0.3467) kg·g — `tcp` 는 USD 질량 0 이지만
+  콜라이더 `tcp_ft_coupler_remeshed` 부피로 PhysX 가 0.3467 kg 을 파생한다. 실제 F/T 커플러 부품이라 그대로 둔다).
+  close 단계는 빈 월드로 계획하므로
+  손가락이 테이블을 누르는 데모가 있고, 그때 손목 반력이 100~300 N 으로 0.3 s 정도 지속된다. 실물이면 하드웨어
+  컴플라이언스로 훨씬 작게 찍힐 힘이라, 데이터 필터링 지표로 쓸 수 있다(`replay_episode --check-only` 의 `wrist_force_max_N`).
+- 손끝: `RigidPrim(track_contact_forces=True)` 로 손가락 원위지 link2+tip net contact force(월드) → `fingertip_force`.
   `get_net_contact_forces(dt=physics_dt)` — dt 를 안 넘기면 스텝당 임펄스(N·s)가 나와 240배 작게 읽힌다.
-  `*_tip` 링크는 콜라이더가 없어 tip 고정조인트 반력은 항상 0 — 기록하지 않는다.
+  `*_tip` 링크는 콜라이더는 있으나 질량이 5.65e-6 kg 이라 tip 고정조인트 반력이 의미 없다 — 기록하지 않고
+  접촉력만 원위지(link2)와 합산한다.
   PhysX 텐서 API 는 센서 패턴이 리스트면 필터도 같은 길이의 리스트-of-리스트여야 한다(`[[]]*n`),
   안 맞추면 `sensor_count` NoneType 에러.
-- 카메라: `record.cameras` 로 head / wrist(`tcp/tool_camera`) 각각 rgb/depth 토글. depth 는
-  `distance_to_image_plane` annotator → uint16 mm `depth.npz`. K/pose 는 trace 에 동봉(ROS 광학축 pose 포함).
-- run 단위: `config.yaml` 사본, `robot_cfg.json`(런타임 PD 게인·한계·물리 파라미터·카메라 K), `assets/<code>/`.
-- 파지 키프레임(pregrasp/grasp/squeeze 손목 world pose·손 q·팔 q)은 `plan.npz` `key_*` + meta `plan.keyframes`.
+- 카메라: `record.cameras` 로 head / wrist_right(`right_arm/geom/tcp/tool_camera`) / wrist_left 각각 rgb/depth 토글.
+  기본은 head 만(2026-09-02 결정). 스모크에서 확인: wrist_left 는 왼팔이 정지라 회색 정지 화면, wrist_right 는 USD
+  tool_camera 방향이 손·물체 반대편(왼팔·벽)을 봐서 그대로는 쓸모가 없다 — 쓰려면 USD 의 tool_camera xform 을 손봐야 함.
+  depth 는 `distance_to_image_plane` annotator → uint16 mm. K/pose 는 episode.npz 에 동봉(ROS 광학축 pose, 매 프레임).
+- `link_wrench (T,39,6)` 은 `record.link_wrenches: true` 일 때만 (기본 off; episode.npz 용량 절반이 이것).
+- 판정: `judge()` 는 lifted ∧ placed ∧ ¬moved_early ∧ **z_rise_ok**(`pickplace.max_z_rise_success` 0.5 m). 2026-09-02
+  기존 성공 데모 208개 중 3개가 물체가 ~1 m 튀어오른 물리 폭발인데 성공으로 찍혀 있어 추가(정상 데모 최대 0.23 m).
+- 파지 키프레임(pregrasp/grasp/squeeze 손목 world pose·손 q·팔 q)은 데이터셋 `g*/meta.json` 의 `grasp_keyframes`
+  (2026-09-03 이전엔 `plan.npz` `key_*`). 데이터셋 `g*/meta.json` 은 학습·재생용 최소 키만(driver `dataset_meta`,
+  2026-09-02) — spawn/reset/플래너 통계/시작 자세를 담은 전체 meta 는 작업 폴더 `meta/<object>/ep{N}/[g{K}/]meta.json`
+  에만 있고, 씬(`ep{N}/`) 단위 meta 는 데이터셋에 안 쓴다.
 - 언어 라벨: `objects.labels_by_code` / 코드명 휴리스틱 + `record.task_template` → meta `language`.
+- 에피소드 목록 `episodes.csv` 는 driver 가 물체마다 갱신(stdlib csv).
 
-비용(can 1개, 227 프레임): 기본(head rgb+depth) 78 ms/프레임·데모당 7 MB, head+wrist 동시 85 ms/프레임·22 MB.
+비용(can 1개, 227 프레임, 구 형식 측정): head rgb+depth 78 ms/프레임·데모당 7 MB, head+손목 1개 85 ms/프레임·22 MB.
+카메라 3개(rgb+depth, 640×480) 스모크 측정(2026-09-02, can, 227 프레임): 실행+저장 약 105 ms/프레임, 데모당 16 MB
+(head_depth 6 MB, wrist_right_depth 8~9 MB, wrist_left_depth 1 MB — 왼손목은 정지 화면이라 압축이 잘 됨, mp4 3개 0.6 MB, episode.npz 0.1 MB).
 
-검증: `tools/replay_episode.py` — `--check-only`(파일 무결성, 아무 python) / Isaac 재생(같은 복구 reset
-→ trace 명령 재실행 → 물체·관절·손목 오차, 성공 판정 대조, `replay_report.json`, `REPLAY RESULT:` 라인).
+검증: `tools/replay_episode.py` — `--check-only`(파일 무결성 + 데이터셋 요약, numpy 있는 python) / Isaac 재생(같은
+복구 reset → `action` 재실행 → 물체·관절·손목 오차, 성공 판정 대조, `REPLAY RESULT:` 라인). 리포트 `replay_report.json`
+(과 `--video` 의 `replay_<cam>.mp4`)은 데이터셋이 아니라 작업 폴더 `meta/<object>/ep{N}/g{K}/` 에 쓴다 —
+계획 원본 `plan.npz` 옆이라 "명령 == 계획" 교차검증도 거기서 된다. `--report-dir` 로 바꿀 수 있다.
 
 ## 좌표/조인트 규약 (지뢰밭 — 전부 이름 기반)
 
@@ -136,11 +162,54 @@ squeeze q를 사용한다. 빈 월드나 다른 손 자세로 재시도하지 �
   T 실측 검증). 테이블 상판 z=0.845 (URDF의 base→link0 오프셋과 일치).
 - USD 조인트 수치는 deg, 런타임 rad — `isaacexec/robot_const.py`가 rad 단일 소스.
 
+## 중력 + 중력보상 (2026-09-02)
+
+손목/플랜지 F/T 가 실센서처럼 자중을 읽도록 오른팔 링크 중력을 켰다(`sim.gravity`). 위치 PD 만으로는 팔이
+처지므로 PhysX generalized gravity force(`Articulation.get_generalized_gravity_forces`)를 매 물리 서브스텝
+`set_joint_efforts` 로 더한다 — actuation force 는 드라이브 힘에 가산되고 `maxForce` 로 잘리지 않으며
+`world.stop()` 에서 지워지므로 매 서브스텝 재인가한다(`PickPlaceEnv._apply_gravity_ff` / `_physics_substeps`).
+
+**토크 한계 처리**: cuRobo 는 위치 궤적만 주고(`plan.npz` = `arm_q`/`hand_q`) 토크 한계를 보지 않는다
+(`rb5_xhand_right.yml` 은 `max_acceleration`/`max_jerk` 만 씀). 실행은 USD 저작 drive `maxForce` 를 쓴다 —
+팔 150·150·100·50·50·50, 손 300 N·m. **URDF 의 `effort` (팔 10 N·m, 손 1.1/0.4 N·m)는 어디서도 쓰이지 않는다.**
+팔 10 N·m 는 물리적으로도 불가능한 플레이스홀더다(자중 유지에만 어깨 38.58 N·m 필요).
+
+손 `maxForce` 300 N·m 는 **실제로는 한 번도 안 걸린다** — 20 데모 파지 구간 실측 손 관절 토크 최대는 11.98 N·m.
+명령 토크 `kp·(q_cmd−q) − kd·q̇` 에서 kp·오차만 보면 4406 N·m 지만 손가락이 빠르게 움직이는 동안 kd·q̇(kd=1146)가
+대부분 상쇄한다. 문제는 상한이 안 걸린다는 것 자체다: 실측 관절 토크가 URDF 모터 한계의 **2~12배**
+(thumb_rota_joint1 11.98 vs 1.1 = 10.9배, index_bend 4.89 vs 0.4 = 12.2배). 모멘트암 ~0.04 m 를 곱하면 손끝 힘
+40~120 N 이 나오고, 실제 XHand 촉각 센서 범위는 0.1~25 N 이다. 고칠 지점은 강성(kp=22918 N·m/rad = USD 100 N·m/deg
+×180/π ×4)이 아니라 **`max_effort` 를 URDF 값(1.1/0.4 N·m)으로 내리는 것** — 그러면 현재 토크가 곧바로 잘린다.
+단 무거운 물체를 놓칠 수 있어 수율 A/B 가 필요하고, `hand_stiffness_scale: 4.0` 도 같이 재검토해야 한다(보류 중).
+피드포워드 τ_g 는 actuation force 라 `maxForce` 에 **잘리지 않는다**(실측: `maxForce` 를 1 N·m 로 낮춰도 자중
+38.58 N·m 를 버티고 EE 이동 0.00 mm). `maxForce` 는 PD 성분만 제한한다.
+
+`conda run -n isaac601 python -m tools.gravity_ft_spike` 실측 (물체 없는 홈 자세, 40 제어스텝 홀드):
+
+| 조건 | EE 처짐 | max\|q-home\| | wrist \|F\| |
+|---|---|---|---|
+| 중력 off (옛 기본) | (기준) | — | 0.0000 N |
+| 중력 on, 보상 없음 | 0.996 mm | 1.716 mrad | 10.934 N |
+| 중력 on + feedforward | **0.012 mm** | **0.051 mrad** | 10.9339 N |
+
+정역학은 링크 질량·COM·pose 로 독립 계산한 값과 소수점 이하까지 일치한다(cos = +1.00000, `|dT| < 5e-6` N·m):
+wrist 10.9339 N = 손 1.1146 kg × g, tcp 14.3346 N = (손 + tcp 커플러 0.3467 kg) × g. 정지 시 `arm_tau` 는
+`arm_tau_ff` 와 정확히 같다. 브링업 게이트 `G6_gravity_statics` 가 이 값을 매번 재확인한다.
+
+수율 A/B (같은 코드·seed 11, 3물체 × 4플랜): 중력 on 9/10, off 8/10 — 저하 없음. `--check-only` 는
+정착 구간(stage 8) 중앙값 `wrist_force_rest_N` 을 찍는다: on 은 9/9 전부 10.934 N(= 손 자중), off 는 8/8 전부 0.0 N.
+(이동 중엔 관성 때문에 `|f|` 가 자중보다 작아지는 게 정상이라 전체 최소값으로는 판정하지 않는다.)
+
+스모크(`rec_smoke_grav`, core_can): 정착 구간 `|f|` = 10.930 N(= 손 자중), 이송 중 거의 정지한 프레임 11.5 N
+(= 손 + 물체), 추종 오차 0.193 rad 로 중력 off 기준선과 동급, replay 비트 일치(0.00 mm). 중력 off 로 기록된
+옛 run 은 자기 `config.yaml` 의 `disable_robot_gravity` 로 그대로 재생된다(3/3 비트 일치 확인).
+
 ## Isaac 6.0.1 특이사항 (sibling M0-M2에서 이월, 6.0.1 재검증 완료)
 
 - `isaacexec/sim_app.py`: libstdc++ 프리로드 + `-h/--help` argv 실드 + EULA. kit이
   stdout/exit code를 삼키므로 게이트는 `... RESULT: ALL PASS` 라인으로 판정.
-- 씬 로드 시 Newton* 스키마 제거(순수 PhysX), 로봇 링크 disableGravity,
+- 씬 로드 시 Newton* 스키마 제거(순수 PhysX), 로봇 링크 중력 = `sim.gravity`(오른팔 on + feedforward 보상,
+  왼팔 off; 옛 키 `disable_robot_gravity` 하위호환),
   양팔 self-collision **비활성**(v3 에셋의 index 콜라이더 결함 회피; cuRobo가 담당),
   손 드라이브 stiffness ×4 (저작값 부족 실측).
 - 갓 저작한 rigid body는 1 물리스텝 커밋 전 pose 쓰기 무시 → 저작 직후 1스텝.

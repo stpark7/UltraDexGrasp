@@ -26,6 +26,7 @@
 - [🔗 Citation](#citation)
 - [📄 License](#license)
 - [👏 Acknowledgements](#acknowledgements)
+- 📦 RB5+XHand pick-and-place dataset format (Isaac Sim): [datasets/README.md](datasets/README.md)
 
 
 ## 🔥 Highlight <a name="highlight"></a>

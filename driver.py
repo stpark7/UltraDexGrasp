@@ -12,16 +12,22 @@ planner.num_plans개 계획하고, 드라이버는 그것을 **전부** 실행�
 실행: python3 driver.py                       (아무 env — stdlib + yaml/numpy 불요)
       python3 driver.py --object-set batch2   (config의 objects.codes_batch2 실행)
       python3 driver.py --objects core_can_10c9...   (부분 실행)
-산출: {out_dir}/{run_name}/{object}/ep{N}/meta.json               (씬 단위 메타)
-      {out_dir}/{run_name}/{object}/ep{N}/g{K}/ {plan.npz, demo_*_True.mp4,
-                                                 trace.npz, depth.npz, meta.json}
-      {out_dir}/{run_name}/failed/{object}/ep{N}/[g{K}/]          (실패 산출물 전체)
-      {out_dir}/{run_name}/{summary.json, config.yaml, robot_cfg.json,
-                            trace_schema.json, assets/<object>/...}   (run 단위 공통 파일)
-성공 데모만 {object}/ 아래 남으므로 학습 데이터는 failed/ 만 제외하면 된다.
-데이터 스키마는 docs/how_ultradexgrasp_works.md §7, 검증은 tools/replay_episode.py.
+산출: 작업 폴더  {run.out_dir}/{run_name}/ {rpc/, exec_worker.log, plan_worker.log, summary.json}
+                  {run.out_dir}/{run_name}/meta/{object}/ep{N}/[g{K}/]{meta.json, plan.npz}
+                                              (전체 진단 메타: spawn/reset/플래너 통계 + 계획 원본)
+                  {run.out_dir}/{run_name}/failed/{object}/ep{N}/[g{K}/]         (실패 산출물 전체)
+      데이터셋   {run.dataset_dir}/{run_name}/{object}/ep{N}/g{K}/
+                      {meta.json, episode.npz, videos/<cam>.mp4, videos/<cam>_depth.npz}
+                  {run.dataset_dir}/{run_name}/{config.yaml, robot_cfg.json, schema.json,
+                                                episodes.csv, assets/<object>/...}
+run.dataset_dir 이 없으면 데이터셋도 작업 폴더에 같이 쓴다. 데이터셋 폴더에는 성공한 데모만 남고
+(실패는 실행 중 failed/ 로 옮겨짐), 데모 meta.json 은 학습·재생에 필요한 최소 키만 담는다(dataset_meta 참조).
+계획 원본 plan.npz 는 명령이 episode.npz action 과 완전히 겹쳐 데이터셋에 남기지 않는다(거기서만 나오는
+파지 키프레임은 meta.grasp_keyframes 로 옮긴다). 수율(실패 포함)은 작업 폴더 summary.json 에만 있다.
+데이터 스키마는 datasets/README.md, 검증은 tools/replay_episode.py.
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -109,15 +115,49 @@ def quat_mul_wxyz(q1, q2):
             w1*z2 + x1*y2 - y1*x2 + z1*w2]
 
 
-def finalize_dir(src_dir, failed_dir, meta, keep):
-    """meta.json 기록. keep=False면 산출물을 통째로 failed/ 아래로 옮긴 뒤 거기에 기록.
+def dataset_meta(gmeta):
+    """데이터셋 g*/meta.json 에 남길 최소 키 — 학습(언어 라벨·파일 목록·프레임 수)과 재생 검증(씬 정의·판정)용.
+    시작 자세는 episode.npz 0프레임, T_world_base 는 robot_cfg.json 에 이미 있고, spawn/reset/플래너 통계·감쇠
+    같은 진단·상수 값은 작업 폴더 meta/ 의 전체 meta 에만 둔다. plan.npz 는 데이터셋에 남기지 않으므로
+    (명령 = episode.npz action) 거기서만 나오는 파지 키프레임은 grasp_keyframes 로 옮긴다."""
+    ex = gmeta.get('execute') or {}
+    phys = gmeta.get('object_physics') or {}
+    return {
+        'object': gmeta['object'], 'episode': gmeta['episode'], 'grasp': gmeta['grasp'],
+        'language': gmeta['language'],
+        'num_frames': ex.get('num_frames'),
+        'files': dict(gmeta.get('files') or {}),
+        'object_asset': gmeta['object_asset'], 'scale': gmeta['scale'],
+        'collision_approximation': gmeta['collision_approximation'],
+        # com_mesh_origin: 선속도를 COM 기준으로 되돌릴 때 필요 (datasets/README.md §속도)
+        'object_physics': {k: phys[k] for k in ('mass', 'static_friction', 'dynamic_friction',
+                                                'com_mesh_origin') if k in phys},
+        'object_pose_world': gmeta['object_pose_world'], 'place_xy': gmeta['place_xy'],
+        'grasp_keyframes': (gmeta.get('plan') or {}).get('keyframes'),
+        'execute': {k: ex[k] for k in ('success', 'lifted', 'placed', 'max_z_rise', 'place_err_xy', 'steps_executed')
+                    if k in ex},
+    }
+
+
+def finalize_dir(src_dir, failed_dir, diag_dir, meta, keep, keep_meta=None, diag_files=()):
+    """전체 meta 는 작업 폴더 diag_dir/meta.json 에 항상 기록(진단용). keep=True 면 산출물을 데이터셋에 남기고
+    keep_meta 가 있으면 그것만 src_dir/meta.json 으로 쓴다(None 이면 데이터셋에 meta.json 을 쓰지 않는다 — 씬 디렉터리).
+    diag_files 는 데이터셋에 남기지 않을 파일 이름 — keep=True 일 때 diag_dir 로 옮긴다.
+    keep=False 면 산출물을 통째로 failed/ 아래로 옮기고 거기에도 전체 meta 를 쓴다.
 
     성공한 것만 {run}/{object}/... 아래 남는다. 디렉터리 자체를 rename 하지 않고 내용물을
     옮기는 이유: 실패한 파지가 먼저 failed/{object}/ep{N}/g{K}/ 를 만들어 둔 상태에서
     에피소드 전체를 rename 하면 "디렉터리가 비어있지 않음"으로 깨진다.
     """
+    os.makedirs(diag_dir, exist_ok=True)
+    write_json_atomic(os.path.join(diag_dir, 'meta.json'), meta)
     if keep:
-        write_json_atomic(os.path.join(src_dir, 'meta.json'), meta)
+        for name in diag_files:
+            src = os.path.join(src_dir, name)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(diag_dir, name))
+        if keep_meta is not None:
+            write_json_atomic(os.path.join(src_dir, 'meta.json'), keep_meta)
         return src_dir
     os.makedirs(failed_dir, exist_ok=True)
     for name in os.listdir(src_dir):
@@ -128,6 +168,43 @@ def finalize_dir(src_dir, failed_dir, meta, keep):
     shutil.rmtree(src_dir, ignore_errors=True)
     write_json_atomic(os.path.join(failed_dir, 'meta.json'), meta)
     return failed_dir
+
+
+def write_episode_index(data_dir):
+    """데이터셋 폴더의 성공 에피소드 목록 episodes.csv 재작성 (stdlib csv). 열 순서는 datasets/README.md 참조."""
+    import csv
+    rows = []
+    for meta_path in sorted(glob.glob(os.path.join(data_dir, '*', 'ep*', 'g*', 'meta.json'))):
+        try:
+            m = json.load(open(meta_path))
+        except (OSError, ValueError):
+            continue
+        g_dir = os.path.dirname(meta_path)
+        ex = m.get('execute') or {}
+        if not ex.get('success'):
+            continue
+        cams = sorted(v.split(':', 1)[1] for v in (m.get('files') or {}).values() if v.startswith('rgb:'))
+        rows.append({
+            'episode_id': f"{m['object']}__ep{m['episode']:02d}_g{m['grasp']:02d}",
+            'path': os.path.relpath(g_dir, data_dir),
+            'object_code': m['object'],
+            'object_name': (m.get('language') or {}).get('object_name', ''),
+            'task': (m.get('language') or {}).get('task', ''),
+            'num_frames': m.get('num_frames', ex.get('num_frames', '')),   # 구 형식은 execute 안에
+            'scale': m.get('scale', ''),
+            'max_z_rise': round(ex['max_z_rise'], 4) if 'max_z_rise' in ex else '',
+            'place_err_xy': round(ex['place_err_xy'], 4) if 'place_err_xy' in ex else '',
+            'cameras': ' '.join(cams),
+        })
+    fields = ['episode_id', 'path', 'object_code', 'object_name', 'task', 'num_frames', 'scale',
+              'max_z_rise', 'place_err_xy', 'cameras']
+    tmp = os.path.join(data_dir, 'episodes.csv.tmp')
+    with open(tmp, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(tmp, os.path.join(data_dir, 'episodes.csv'))
+    return len(rows)
 
 
 def pose_drift(a, b):
@@ -233,30 +310,34 @@ def main():
     scale_by_code = config['objects'].get('scale_by_code') or {}
     collision_by_code = config['objects'].get('collision_by_code') or {}
     collision_default = config['sim'].get('object_collision_approximation', 'convexHull')
-    run_dir = os.path.join(REPO, config['run']['out_dir'], args.run_name)
-    rpc_dir = os.path.join(run_dir, 'rpc')
+    # 작업 폴더(rpc·로그·failed) 와 데이터셋 폴더(성공 데모 + run 메타) 분리
+    work_dir = os.path.join(REPO, config['run']['out_dir'], args.run_name)
+    dataset_root = config['run'].get('dataset_dir')
+    data_dir = os.path.join(REPO, dataset_root, args.run_name) if dataset_root else work_dir
+    rpc_dir = os.path.join(work_dir, 'rpc')
     os.makedirs(rpc_dir, exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
+    print(f'work dir: {os.path.relpath(work_dir, REPO)}\ndataset dir: {os.path.relpath(data_dir, REPO)}')
 
     execw = Worker('exec', ['conda', 'run', '--no-capture-output', '-n', 'isaac601', 'python', '-m',
                             'isaacexec.worker', '--run-dir', rpc_dir, '--config', args.config],
-                   rpc_dir, os.path.join(rpc_dir, 'exec_ready.json'), os.path.join(run_dir, 'exec_worker.log'))
+                   rpc_dir, os.path.join(rpc_dir, 'exec_ready.json'), os.path.join(work_dir, 'exec_worker.log'))
     planw = Worker('plan', ['conda', 'run', '--no-capture-output', '-n', 'bodex', 'python', '-m',
                             'planner.worker', '--run-dir', rpc_dir, '--config', args.config],
-                   rpc_dir, os.path.join(rpc_dir, 'plan_ready.json'), os.path.join(run_dir, 'plan_worker.log'))
+                   rpc_dir, os.path.join(rpc_dir, 'plan_ready.json'), os.path.join(work_dir, 'plan_worker.log'))
     print('waiting for workers...')
     execw.wait_ready(timeout=900)
     print('executor ready')
     planw.wait_ready(timeout=900)
     print('planner ready')
 
-    # run 단위 공통 파일: 설정 사본, 실제 PhysX 제어기/물리 파라미터, trace 스키마
-    shutil.copy2(args.config, os.path.join(run_dir, 'config.yaml'))
+    # run 단위 공통 파일(데이터셋 폴더): 설정 사본, 실제 PhysX 제어기/물리 파라미터, episode.npz 스키마
+    shutil.copy2(args.config, os.path.join(data_dir, 'config.yaml'))
     rc = execw.call({'op': 'robot_cfg'}, timeout=120)
     if not rc.get('ok'):
         raise RuntimeError(f"robot_cfg failed: {rc.get('reason')}")
-    write_json_atomic(os.path.join(run_dir, 'robot_cfg.json'), rc['robot_cfg'])
-    write_json_atomic(os.path.join(run_dir, 'trace_schema.json'),
-                      {'trace.npz': rc['trace_schema'], 'depth.npz': rc['depth_schema']})
+    write_json_atomic(os.path.join(data_dir, 'robot_cfg.json'), rc['robot_cfg'])
+    write_json_atomic(os.path.join(data_dir, 'schema.json'), rc['schema'])
 
     ws = config['pickplace']['pick_workspace']
     place_xy = config['pickplace']['place_xy']
@@ -264,24 +345,26 @@ def main():
     tol_pos = config['pickplace'].get('reset_drift_tol_pos', 0.005)
     tol_rot = config['pickplace'].get('reset_drift_tol_rot_deg', 5.0) * math.pi / 180
     plan_timeout = config['run'].get('plan_timeout', 1500)
-    failed_root = os.path.join(run_dir, 'failed')
+    failed_root = os.path.join(work_dir, 'failed')
+    diag_root = os.path.join(work_dir, 'meta')      # 전체 진단 meta (데이터셋 meta.json 은 최소 키만)
     summary = {'objects': {}, 'config_place_xy': place_xy,
                'object_set': 'custom' if args.objects else args.object_set, 'seed': args.seed}
 
     try:
         for code in codes:
             obj_dir = obj_dirs[code]
-            obj_out = os.path.join(run_dir, code)
+            obj_out = os.path.join(data_dir, code)
             collision = collision_by_code.get(code, collision_default)
             os.makedirs(obj_out, exist_ok=True)
             asset_rel = os.path.join('assets', code)
-            copy_object_asset(obj_dir, os.path.join(run_dir, asset_rel))
+            copy_object_asset(obj_dir, os.path.join(data_dir, asset_rel))
             language = language_label(code, config)
             episodes, grasp_results = [], []
             successes = 0
             for ep in range(config['run']['episodes_per_object']):
                 ep_dir = os.path.join(obj_out, f'ep{ep:02d}')
                 failed_ep_dir = os.path.join(failed_root, code, f'ep{ep:02d}')
+                diag_ep_dir = os.path.join(diag_root, code, f'ep{ep:02d}')
                 os.makedirs(ep_dir, exist_ok=True)
                 preferred = config['objects']['scale_preferred']
                 if ep >= config['run'].get('scale_fallback_after', 99):
@@ -303,7 +386,7 @@ def main():
                 meta['reset'] = r
                 if not r.get('ok') or not r.get('settled'):
                     meta['result'] = 'reset_failed'
-                    finalize_dir(ep_dir, failed_ep_dir, meta, keep=False)
+                    finalize_dir(ep_dir, failed_ep_dir, diag_ep_dir, meta, keep=False)
                     episodes.append(meta)
                     continue
 
@@ -325,7 +408,7 @@ def main():
                 if not p.get('ok'):
                     meta['result'] = f"plan_failed:{p.get('reason')}"
                     print(f'  plan failed: {p.get("reason")}')
-                    finalize_dir(ep_dir, failed_ep_dir, meta, keep=False)
+                    finalize_dir(ep_dir, failed_ep_dir, diag_ep_dir, meta, keep=False)
                     episodes.append(meta)
                     continue
                 print(f'  planned {len(plans)} grasps '
@@ -338,6 +421,7 @@ def main():
                 for k, pl in enumerate(plans):
                     g_dir = os.path.join(ep_dir, f'g{k:02d}')
                     failed_g_dir = os.path.join(failed_ep_dir, f'g{k:02d}')
+                    diag_g_dir = os.path.join(diag_ep_dir, f'g{k:02d}')
                     os.makedirs(g_dir, exist_ok=True)
                     plan_npz = os.path.join(g_dir, 'plan.npz')
                     os.replace(pl['plan_path'], plan_npz)
@@ -350,7 +434,7 @@ def main():
                              'object_asset': f'{asset_rel}/mesh/simplified.obj', 'object_dir': obj_dir,
                              'object_physics': r.get('object'), 'collision_approximation': collision,
                              'language': language, 'robot_cfg': 'robot_cfg.json',
-                             'trace_schema': 'trace_schema.json', 'plan_file': 'plan.npz',
+                             'schema': 'schema.json', 'plan_file': 'plan.npz',
                              'plan': {kk: vv for kk, vv in pl.items() if kk != 'plan_path'}}
 
                     # 모든 파지(k=0 포함)를 "정착 pose 에 재배치 + 속도 0" 상태에서 시작한다. k>0 은 직전 실행이
@@ -369,25 +453,20 @@ def main():
                                 or drift[0] > tol_pos or drift[1] > tol_rot):
                             gmeta['result'] = 'reset_drift'
                             print(f'  g{k}: reset_drift {drift} — skip')
-                            finalize_dir(g_dir, failed_g_dir, gmeta, keep=False)
+                            finalize_dir(g_dir, failed_g_dir, diag_g_dir, gmeta, keep=False)
                             ep_meta_results.append(gmeta['result'])
                             grasp_results.append(gmeta['result'])
                             continue
 
-                    video_tmp = os.path.join(g_dir, 'demo.mp4')
-                    e = execw.call({'op': 'execute', 'plan_npz': plan_npz,
-                                    'video_path': video_tmp, 'place_xy': place_xy,
-                                    'trace_path': os.path.join(g_dir, 'trace.npz')}, timeout=600)
+                    e = execw.call({'op': 'execute', 'plan_npz': plan_npz, 'out_dir': g_dir,
+                                    'place_xy': place_xy}, timeout=600)
                     gmeta['execute'] = e
                     ok = bool(e.get('ok') and e.get('success'))
                     gmeta['result'] = 'success' if ok else 'exec_failed'
-                    files = dict(e.get('files') or {})
-                    if os.path.exists(video_tmp):
-                        video_name = f'demo_{code}_ep{ep}_g{k}_{ok}.mp4'
-                        os.replace(video_tmp, os.path.join(g_dir, video_name))
-                        files[video_name] = files.pop('demo.mp4', 'rgb:primary')
-                    gmeta['files'] = files
-                    finalize_dir(g_dir, failed_g_dir, gmeta, keep=ok)
+                    gmeta['files'] = dict(e.get('files') or {})
+                    finalize_dir(g_dir, failed_g_dir, diag_g_dir, gmeta, keep=ok,
+                                 keep_meta=dataset_meta(gmeta) if ok else None,
+                                 diag_files=('plan.npz',))
                     ep_meta_results.append(gmeta['result'])
                     grasp_results.append(gmeta['result'])
                     print(f'  g{k}: result={gmeta["result"]} lifted={e.get("lifted")} '
@@ -399,7 +478,7 @@ def main():
                 meta['grasp_results'] = ep_meta_results
                 ep_ok = 'success' in ep_meta_results
                 meta['result'] = 'success' if ep_ok else 'all_grasps_failed'
-                finalize_dir(ep_dir, failed_ep_dir, meta, keep=ep_ok)
+                finalize_dir(ep_dir, failed_ep_dir, diag_ep_dir, meta, keep=ep_ok)   # 씬 meta 는 데이터셋에 안 씀
                 episodes.append(meta)
                 if successes >= config['run']['successes_per_object']:
                     break
@@ -415,7 +494,8 @@ def main():
                 'episode_results': [m.get('result') for m in episodes],
                 'grasp_results': grasp_results,
             }
-            write_json_atomic(os.path.join(run_dir, 'summary.json'), summary)
+            write_json_atomic(os.path.join(work_dir, 'summary.json'), summary)
+            write_episode_index(data_dir)
     finally:
         execw.shutdown()
         planw.shutdown()

@@ -16,3 +16,4 @@ asset/
 outputs/
 outputs_bringup.log
 .worktrees/
+datasets/raw/

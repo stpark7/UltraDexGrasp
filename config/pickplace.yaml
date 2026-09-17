@@ -14,7 +14,14 @@ sim:
   right_robot_root_prim: '/World/right_arm'
   head_camera_prim: '/World/head_camera'
   table_height: 0.845            # env 콜라이더 상판 z (USD 실측; bring-up 게이트에서 재검증)
-  disable_robot_gravity: true
+  # 로봇 링크 중력. 오른팔을 켜야 wrist/tcp wrench 에 손 자중(≈10.9 N)이 실센서처럼 잡힌다.
+  # 위치 PD 만으로는 EE 가 1.0 mm 처지므로 PhysX generalized gravity force 를 매 물리 서브스텝
+  # 관절 토크로 더한다(실측 처짐 0.012 mm, tools/gravity_ft_spike.py). 왼팔은 홈 유지만 하므로 off.
+  gravity:
+    right_arm: true
+    left_arm: false
+    compensation: feedforward   # feedforward | none
+  # (옛 키 disable_robot_gravity 도 계속 읽는다 — 그 키만 있는 옛 run 은 보상 없이 기록 당시대로 재생)
   disable_self_collision: true   # v3 에셋 index 콜라이더 결함 → sim self-collision off (cuRobo가 담당)
   hand_stiffness_scale: 4.0      # Milestone A 실측: 저작 손 게인 부족 → ×4
   # 물체 콜라이더 근사 기본값: convexHull(기존 배치 기준선) | convexDecomposition | sdf.
@@ -46,24 +53,28 @@ pickplace:
   place_xy: [0.52, -0.38]
   place_tol_xy: 0.10
   lift_success_thresh: 0.08
+  max_z_rise_success: 0.5        # m. 물체가 이보다 높이 튀면 물리 폭발로 보고 실패 처리 (정상 데모는 lift 0.15 → 최대 0.25)
   # 2번째 이후 파지 실행 전, 물체를 계획 당시 자세로 되돌린 뒤 허용하는 오차.
   # 넘으면 그 파지는 실행하지 않고 reset_drift 로 기록(계획 전제가 깨진 상태라 무의미)
   reset_drift_tol_pos: 0.005     # m
   reset_drift_tol_rot_deg: 5.0
 
-# 에피소드 데이터 기록 (isaacexec/episode.py TRACE_SCHEMA, docs/how_ultradexgrasp_works.md §7).
+# 에피소드 데이터 기록 (isaacexec/episode.py SPEC, datasets/README.md).
 # 관절/물체/손목 상태·속도·F/T·손끝 접촉력은 항상 기록되고, 여기서는 카메라/depth/부가 항목만 고른다.
 record:
+  # 카메라마다 videos/<cam>.mp4 (rgb) 와 videos/<cam>_depth.npz (depth). 켠 카메라 수만큼 렌더 비용이 는다
+  # (측정: head 만 ~80 ms/프레임·6.5 MB/데모, 3개 rgb+depth 약 105 ms/프레임(저장 포함)·16 MB/데모).
+  # 기본은 head 만 (2026-09-02 결정: 왼팔이 정지라 wrist_left 는 정보가 없고, wrist_right 는 USD tool_camera 방향이
+  # 손·물체를 비추지 않음). rgb/depth 둘 다 false 면 렌더 프로덕트 자체를 만들지 않는다(비용 0).
   cameras:
-    head:  {prim: '/World/head_camera', rgb: true, depth: true}
-    # 손목 카메라(USD tcp/tool_camera). rgb/depth 를 켜면 렌더 프로덕트가 하나 더 생겨 스텝당 렌더 비용 증가.
-    wrist: {prim: '/World/right_arm/geom/tcp/tool_camera', rgb: false, depth: false}
-  primary_camera: head           # demo_*.mp4 로 저장되는 카메라 (나머지는 rgb_<cam>.mp4)
+    head:        {prim: '/World/head_camera',                    rgb: true,  depth: true}
+    wrist_right: {prim: '/World/right_arm/geom/tcp/tool_camera', rgb: false, depth: false}
+    wrist_left:  {prim: '/World/left_arm/geom/tcp/tool_camera',  rgb: false, depth: false}
   resolution: [640, 480]
-  depth_max_m: 5.0               # depth.npz(uint16 mm) 에서 이 거리 이상은 0
-  rgb_npz: false                 # true 면 rgb_<cam>.npz(무손실 uint8)도 저장 (데모당 ~100 MB)
-  fingertip_contact_forces: true # RigidPrim(track_contact_forces) 손끝 net contact force
-  link_wrenches: true            # 오른팔 전 링크 incoming joint 반력 (N,39,6)
+  depth_max_m: 5.0               # <cam>_depth.npz(uint16 mm) 에서 이 거리 이상은 0
+  rgb_npz: false                 # true 면 videos/<cam>_rgb.npz(무손실 uint8)도 저장 (카메라당 데모 ~100 MB)
+  fingertip_contact_forces: true # RigidPrim(track_contact_forces) 손끝 net contact force → fingertip_force
+  link_wrenches: false           # true 면 오른팔 전 링크 incoming joint 반력 link_wrench (T,39,6) 추가 (episode.npz 용량 2배)
   # 언어 라벨: objects.labels_by_code 에 없는 코드는 코드명에서 휴리스틱으로 물체 이름을 만든다.
   task_template: 'Pick up the {object} and place it at the target location.'
 
@@ -150,7 +161,8 @@ objects:
   warmup_code: core_can_10c9a321485711a88051229d056d81db
 
 run:
-  out_dir: 'outputs/pickplace'
+  out_dir: 'outputs/pickplace'   # 작업 폴더: rpc/, worker 로그, failed/ (데이터셋 아님)
+  dataset_dir: 'datasets/raw'    # 데이터셋 폴더: 성공 데모 + run 메타(config/robot_cfg/schema/assets/episodes.csv). 비우면 out_dir 에 같이 쓴다
   episodes_per_object: 5         # 한 에피소드 = 씬 1개(= 파지 최대 num_plans개)
   successes_per_object: 10       # 성공 '데모(파지)' 누적 수 — 도달하면 다음 오브젝트로
   scale_fallback_after: 3        # 이 에피소드부터 scale_fallback 사용 (큰/미끄러운 물체 대응)

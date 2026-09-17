@@ -1,6 +1,6 @@
 """Isaac 6.0.1 executor 워커 — 파일 RPC 루프.
 
-실행: conda run -n isaac601 python -m isaacexec.worker --run-dir outputs/pickplace/run
+실행: conda run -n isaac601 python -m isaacexec.worker --run-dir outputs/pickplace/<run>/rpc
 프로토콜: {run_dir}/exec_cmd_{seq:04d}.json 을 폴링 → 처리 → exec_res_{seq:04d}.json 원자적 기록.
 ops: robot_cfg / reset / execute / shutdown  (driver.py 참조)
 """
@@ -15,7 +15,7 @@ launch_app()
 import numpy as np
 import yaml
 
-from isaacexec.episode import DEPTH_SCHEMA, TRACE_SCHEMA, execute_plan, judge
+from isaacexec.episode import DEPTH_SPEC, FRAME_CONVENTION, SPEC, VEL_REFERENCE, execute_plan, judge
 from isaacexec.pickplace_env import PickPlaceEnv
 
 
@@ -27,8 +27,10 @@ def write_json_atomic(path, obj):
 
 
 def do_robot_cfg(env, cmd, config):
+    # frame_convention / vel_reference: 데모마다 episode.npz 에도 들어가지만, run 폴더만 봐도 규약을 알 수 있게 여기에도 남긴다
     return {'ok': True, 'robot_cfg': env.get_robot_cfg(),
-            'trace_schema': TRACE_SCHEMA, 'depth_schema': DEPTH_SCHEMA}
+            'schema': {'episode.npz': SPEC, 'videos/<cam>_depth.npz': DEPTH_SPEC,
+                       'frame_convention': FRAME_CONVENTION, 'vel_reference': VEL_REFERENCE}}
 
 
 def do_reset(env, cmd, config):
@@ -63,9 +65,7 @@ def do_execute(env, cmd, config):
     rec, info = execute_plan(env, left_home, arm_q, hand_q, stage_ids,
                              record_cfg=config.get('record'), hold_steps=20)
     res = judge(info, cmd['place_xy'], config['pickplace'])
-    out_dir = os.path.dirname(cmd['video_path'])
-    files = rec.save(out_dir, trace_name=os.path.basename(cmd.get('trace_path') or 'trace.npz'),
-                     primary_video_path=cmd['video_path'], fps=config['run']['video_fps'])
+    files = rec.save(cmd['out_dir'], fps=config['run']['video_fps'])  # episode.npz + videos/
     res.update({'ok': True, 'num_frames': len(rec), 'files': files})
     return res
 

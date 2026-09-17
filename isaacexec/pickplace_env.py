@@ -11,10 +11,14 @@ sibling 체크아웃(/home/lee/sangtae/UltraDexGrasp, Isaac 5.1 M0-M2)에서 실
 
 데이터 기록용 센서(추가 센서 프림 없음 — 전부 PhysX 가 이미 계산하는 값을 읽는다):
 - 링크 pose/속도: SingleRigidPrim(tcp, right_hand_link, 물체)
-- 손목/플랜지 F/T: articulation get_measured_joint_forces (링크 incoming joint 반력; *_tip 링크는
-  콜라이더/질량이 없어 반력이 항상 0 이므로 손끝은 접촉력으로만 기록)
+- 손목/플랜지 F/T: articulation get_measured_joint_forces (링크 incoming joint 반력)
 - 손끝 접촉력: RigidPrim(track_contact_forces) — 손가락 원위지 link2 + tip
 - depth: Camera distance_to_image_plane annotator
+
+중력(sim.gravity): 실센서처럼 손 자중이 F/T 에 잡히도록 오른팔 링크 중력을 켜고, 위치 PD 만으로는
+팔이 처지므로(실측 1.0 mm) PhysX generalized gravity force 를 매 물리 서브스텝 관절 토크로 더한다
+(실측 처짐 0.012 mm). 실제 RB5 컨트롤러의 중력보상과 같은 구조. 옛 설정 키 disable_robot_gravity 도
+계속 읽으므로 중력 off 로 기록된 run 은 자기 config.yaml 로 그대로 재생된다.
 """
 import os
 
@@ -37,7 +41,7 @@ from isaacexec.usd_util import (
     set_articulation_self_collision, set_links_disable_gravity,
 )
 from isaacexec.object_util import author_object_prim
-from isaacexec.episode import FINGER_NAMES
+from isaacexec.episode import FINGER_NAMES, lin_vel_at_origin
 
 # 손가락별 원위지 링크(접촉력 집계 대상)와 tip 링크(incoming 고정조인트 반력) — USD 링크 이름
 FINGER_DISTAL_LINKS = {
@@ -54,6 +58,23 @@ def calculate_angle_between_quat(q1, q2):
     return (R.from_quat(q1, scalar_first=True).inv() * R.from_quat(q2, scalar_first=True)).magnitude()
 
 
+def resolve_gravity_cfg(sim_config):
+    """sim.gravity 블록 해석 (옛 sim.disable_robot_gravity 하위호환).
+
+    반환 {'right_arm': bool, 'left_arm': bool, 'compensation': 'feedforward'|'none'}.
+    옛 키만 있는 run 의 config.yaml 은 기록 당시와 동일하게 재생돼야 하므로 보상은 none 이다.
+    """
+    block = sim_config.get('gravity')
+    if block is not None:
+        comp = str(block.get('compensation', 'none'))
+        if comp not in ('feedforward', 'none'):
+            raise ValueError(f"sim.gravity.compensation must be 'feedforward' or 'none': {comp}")
+        return {'right_arm': bool(block.get('right_arm', False)),
+                'left_arm': bool(block.get('left_arm', False)), 'compensation': comp}
+    on = not sim_config.get('disable_robot_gravity', True)
+    return {'right_arm': on, 'left_arm': on, 'compensation': 'none'}
+
+
 class PickPlaceEnv:
     def __init__(self, config, control_hz=20, timestep=1 / 240):
         self.control_hz = control_hz
@@ -63,6 +84,10 @@ class PickPlaceEnv:
         self.config = config
         self.sim_config = config['sim']
         self.record_config = config.get('record') or {}
+        self.gravity_cfg = resolve_gravity_cfg(self.sim_config)
+        self._ff_views = []          # _post_reset_setup 에서 채움: [(로봇, articulation view)]
+        self._ff_right = False       # 오른팔이 중력보상 대상인가 (arm_tau_ff 기록 조건)
+        self._tau_ff = np.zeros(18)  # 마지막으로 인가한 오른팔 중력보상 토크 (PhysX dof 순서)
         self.hand_dof = 12
         self.table_height = self.sim_config['table_height']
         self.arm_joint_names = list(RB5_ARM_JOINT_ORDER)
@@ -79,6 +104,7 @@ class PickPlaceEnv:
         self._set_up_robot(stage)
         self.object = None
         self.object_info = None
+        self.object_com_local = np.zeros(3)  # 메쉬 원점 기준 COM (spawn_object 에서 PhysX 실측값으로 교체)
         self._authored_object_key = None
         self._set_up_sensors()
         self._set_up_cameras()
@@ -106,9 +132,11 @@ class PickPlaceEnv:
         self.world.scene.add(self.robot_left)
         self.world.scene.add(self.robot_right)
 
-        if self.sim_config.get('disable_robot_gravity', True):
-            set_links_disable_gravity(stage, self.sim_config['left_robot_root_prim'], disable=True)
-            set_links_disable_gravity(stage, self.sim_config['right_robot_root_prim'], disable=True)
+        # 런타임 스테이지 결정성을 위해 켜든 끄든 양팔 모두 명시적으로 저작한다
+        set_links_disable_gravity(stage, self.sim_config['left_robot_root_prim'],
+                                  disable=not self.gravity_cfg['left_arm'])
+        set_links_disable_gravity(stage, self.sim_config['right_robot_root_prim'],
+                                  disable=not self.gravity_cfg['right_arm'])
         if self.sim_config.get('disable_self_collision', True):
             set_articulation_self_collision(stage, self.sim_config['left_articulation_prim'], enabled=False)
             set_articulation_self_collision(stage, self.sim_config['right_articulation_prim'], enabled=False)
@@ -192,6 +220,26 @@ class PickPlaceEnv:
         self.wrist_row = self._row['right_hand_link']
         self.tcp_row = self._row['tcp']
 
+        # 중력보상 대상 뷰 + 런타임 질량 (USD 질량 0 인 링크는 PhysX 가 콜라이더 부피로 파생하므로 실측값을 쓴다)
+        self._ff_views = []
+        if self.gravity_cfg['compensation'] == 'feedforward':
+            for robot, on in ((self.robot_right, self.gravity_cfg['right_arm']),
+                              (self.robot_left, self.gravity_cfg['left_arm'])):
+                if on:
+                    self._ff_views.append((robot, robot._articulation_view))
+        # arm_tau_ff/hand_tau_ff 는 오른팔 값이므로 오른팔이 보상 대상일 때만 기록한다
+        self._ff_right = any(robot is self.robot_right for robot, _ in self._ff_views)
+        masses = np.asarray(self.robot_right._articulation_view.get_body_masses(), dtype=np.float64)[0]
+        self.body_masses = masses
+        self.hand_mass = float(masses[[i for i, n in enumerate(self.right_body_names)
+                                       if n.startswith('right_hand')]].sum())
+        self.tcp_mass = float(masses[self.tcp_row])
+        # 링크 로컬 COM (PhysX 는 선속도를 COM 기준으로 준다 — get_state 에서 링크 원점 기준으로 되돌린다)
+        coms = self.robot_right._articulation_view.get_body_coms()
+        self.body_coms = np.asarray(coms[0] if isinstance(coms, tuple) else coms, dtype=np.float64)[0]
+        self.wrist_com_local = self.body_coms[self.wrist_row]
+        self.tcp_com_local = self.body_coms[self.tcp_row]
+
         for camera in self.cameras.values():
             camera.initialize()
         for name in self.depth_cameras:
@@ -211,10 +259,29 @@ class PickPlaceEnv:
         self.robot_left.apply_action(ArticulationAction(joint_positions=self._to_physx(np.asarray(action[:n]), self.LEFT_CANONICAL_FROM_PHYSX)))
         self.robot_right.apply_action(ArticulationAction(joint_positions=self._to_physx(np.asarray(action[n:]), self.RIGHT_CANONICAL_FROM_PHYSX)))
 
+    def _apply_gravity_ff(self):
+        """PhysX generalized gravity force 를 관절 actuation force 로 인가 (드라이브 힘에 가산).
+
+        actuation force 는 world.stop() 에서 지워지고 드라이브 maxForce 로 잘리지 않으므로 매 물리
+        서브스텝 재인가한다. 값이 비면 조용히 넘기지 않고 즉시 실패시킨다.
+        """
+        for robot, view in self._ff_views:
+            tau = np.asarray(view.get_generalized_gravity_forces(), dtype=np.float64)  # (1,18) PhysX dof 순서
+            if not np.isfinite(tau).all():
+                raise RuntimeError(f'non-finite generalized gravity forces for {robot.name}: {tau}')
+            view.set_joint_efforts(tau)
+            if robot is self.robot_right:
+                self._tau_ff = tau[0]
+
+    def _physics_substeps(self):
+        """제어 스텝 1회분 물리 서브스텝 (중력보상 포함) — step/warm_up/spawn_object 공용."""
+        for _ in range(self.frame_skip):
+            self._apply_gravity_ff()
+            self.world.step(render=False)
+
     def step(self, action, render=True):
         self.apply_action(action)
-        for _ in range(self.frame_skip):
-            self.world.step(render=False)
+        self._physics_substeps()
         if render:
             self.world.render()
 
@@ -224,6 +291,13 @@ class PickPlaceEnv:
     def _pose7(prim):
         pos, quat = prim.get_world_pose()
         return np.concatenate([np.asarray(pos), np.asarray(quat)]).astype(np.float64)
+
+    @staticmethod
+    def _lin_vel_at_origin(prim, com_local, quat_wxyz):
+        """프림의 PhysX 속도를 읽어 (선속도@바디원점, 각속도) 로 돌려준다 — episode.lin_vel_at_origin 참조."""
+        v_com = np.asarray(prim.get_linear_velocity(), dtype=np.float64)
+        w = np.asarray(prim.get_angular_velocity(), dtype=np.float64)
+        return lin_vel_at_origin(v_com, w, quat_wxyz, com_local), w
 
     def get_ee_pose(self):
         """right_hand_link의 world pose (pos3 + quat wxyz)."""
@@ -235,7 +309,7 @@ class PickPlaceEnv:
         return qpos_l.astype(np.float64), qpos_r.astype(np.float64)
 
     def get_state(self, link_wrenches=True):
-        """한 프레임의 전체 측정값 dict (isaacexec.episode.TRACE_SCHEMA 참조)."""
+        """한 프레임의 전체 측정값 dict (isaacexec.episode.EpisodeRecorder.arrays 가 SPEC 키로 재조립)."""
         il, ir = self.LEFT_CANONICAL_FROM_PHYSX, self.RIGHT_CANONICAL_FROM_PHYSX
         q_r = np.asarray(self.robot_right.get_joint_positions(), dtype=np.float64)[ir]
         qd_r = np.asarray(self.robot_right.get_joint_velocities(), dtype=np.float64)[ir]
@@ -243,22 +317,36 @@ class PickPlaceEnv:
         q_l = np.asarray(self.robot_left.get_joint_positions(), dtype=np.float64)[il]
         qd_l = np.asarray(self.robot_left.get_joint_velocities(), dtype=np.float64)[il]
         jf = np.asarray(self.robot_right.get_measured_joint_forces(), dtype=np.float64)  # (L,6) 링크 순서
+        # pose 와 같은 점(링크 원점 / 메쉬 원점)의 속도를 기록한다 — _lin_vel_at_origin 참조
+        object_pose = self.get_object_pose()
+        wrist_pose = self._pose7(self.ee_right)
+        tcp_pose = self._pose7(self.tcp_right)
+        if self.object is not None:
+            obj_lin, obj_ang = self._lin_vel_at_origin(self.object, self.object_com_local, object_pose[3:])
+        else:
+            obj_lin, obj_ang = np.zeros(3), np.zeros(3)
+        wrist_lin, wrist_ang = self._lin_vel_at_origin(self.ee_right, self.wrist_com_local, wrist_pose[3:])
+        tcp_lin, tcp_ang = self._lin_vel_at_origin(self.tcp_right, self.tcp_com_local, tcp_pose[3:])
         st = {
             'arm_q': q_r[:6], 'arm_qd': qd_r[:6], 'arm_tau': tau_r[:6],
             'hand_q': q_r[6:], 'hand_qd': qd_r[6:], 'hand_tau': tau_r[6:],
             'left_q': q_l, 'left_qd': qd_l,
-            'object_pose': self.get_object_pose(),
-            'object_lin_vel': np.asarray(self.object.get_linear_velocity(), dtype=np.float64) if self.object is not None else np.zeros(3),
-            'object_ang_vel': np.asarray(self.object.get_angular_velocity(), dtype=np.float64) if self.object is not None else np.zeros(3),
-            'wrist_pose': self._pose7(self.ee_right),
-            'wrist_lin_vel': np.asarray(self.ee_right.get_linear_velocity(), dtype=np.float64),
-            'wrist_ang_vel': np.asarray(self.ee_right.get_angular_velocity(), dtype=np.float64),
-            'tcp_pose': self._pose7(self.tcp_right),
-            'tcp_lin_vel': np.asarray(self.tcp_right.get_linear_velocity(), dtype=np.float64),
-            'tcp_ang_vel': np.asarray(self.tcp_right.get_angular_velocity(), dtype=np.float64),
+            'object_pose': object_pose,
+            'object_lin_vel': obj_lin,
+            'object_ang_vel': obj_ang,
+            'wrist_pose': wrist_pose,
+            'wrist_lin_vel': wrist_lin,
+            'wrist_ang_vel': wrist_ang,
+            'tcp_pose': tcp_pose,
+            'tcp_lin_vel': tcp_lin,
+            'tcp_ang_vel': tcp_ang,
             'wrist_wrench': jf[self.wrist_row],
             'tcp_wrench': jf[self.tcp_row],
         }
+        if self._ff_right:
+            tau_ff = self._tau_ff[ir]
+            st['arm_tau_ff'] = tau_ff[:6]
+            st['hand_tau_ff'] = tau_ff[6:]
         if link_wrenches:
             st['link_wrench'] = jf
         if self.contact_view is not None:
@@ -300,11 +388,16 @@ class PickPlaceEnv:
 
     def get_robot_cfg(self):
         """실제 PhysX 에 적용된 제어기/물리 파라미터 덤프 (run/robot_cfg.json 용)."""
+        ff = self.gravity_cfg['compensation'] == 'feedforward'
+        drive = 'position (PD: tau = kp*(q_cmd-q) - kd*qd)'
+        if ff:
+            drive += ' + tau_g(q) feedforward (PhysX generalized gravity force, 매 물리 서브스텝 actuation force 로 가산)'
+
         def arm_block(robot, idx, names, home):
             props = robot.dof_properties
             blk = {'dof_names_canonical': list(names), 'dof_names_physx': list(robot.dof_names),
                    'canonical_from_physx_index': [int(i) for i in idx],
-                   'home_q': [float(v) for v in home], 'drive': 'position (PD: tau = kp*(q_cmd-q) - kd*qd)'}
+                   'home_q': [float(v) for v in home], 'drive': drive}
             kps = np.asarray(robot.get_articulation_controller().get_gains()[0], dtype=np.float64)
             kds = np.asarray(robot.get_articulation_controller().get_gains()[1], dtype=np.float64)
             blk['stiffness'] = kps[idx].tolist()
@@ -330,7 +423,8 @@ class PickPlaceEnv:
                           'rgb': name in self.rgb_cameras, 'depth': name in self.depth_cameras}
         return {
             'physics': dict(self.physics_scene_cfg, physics_dt=self.timestep, control_hz=self.control_hz,
-                            frame_skip=self.frame_skip, rendering_per_control_step=1),
+                            frame_skip=self.frame_skip, rendering_per_control_step=1,
+                            gravity_m_s2=9.81, gravity_dir=[0.0, 0.0, -1.0]),
             'right_arm': dict(arm_block(self.robot_right, self.RIGHT_CANONICAL_FROM_PHYSX,
                                         self.arm_joint_names + self.hand_joint_names, self.init_qpos[1]),
                               articulation_prim=self.sim_config['right_articulation_prim'],
@@ -339,12 +433,31 @@ class PickPlaceEnv:
                               ee_prim=self.sim_config['right_ee_prim'], tcp_prim=self._link_path('tcp'),
                               hand_stiffness_scale=float(self.sim_config.get('hand_stiffness_scale', 1.0)),
                               self_collision=not self.sim_config.get('disable_self_collision', True),
-                              gravity=not self.sim_config.get('disable_robot_gravity', True)),
+                              gravity=self.gravity_cfg['right_arm'],
+                              gravity_compensation=self.gravity_cfg['compensation'],
+                              body_masses_kg=[float(m) for m in self.body_masses],
+                              body_coms_local=[[float(v) for v in c] for c in self.body_coms],
+                              hand_mass_kg=self.hand_mass, tcp_mass_kg=self.tcp_mass,
+                              vel_frame={
+                                  'reference_point': '링크 원점 (pose 와 동일)',
+                                  'physx_native': 'COM 기준 — 기록 시 v_origin = v_com - w x (R @ com_local) 로 변환',
+                                  'com_local': {'right_hand_link': [float(v) for v in self.wrist_com_local],
+                                                'tcp': [float(v) for v in self.tcp_com_local]},
+                                  'angular': '기준점 무관 (PhysX 값 그대로)'},
+                              wrench_frame={
+                                  'convention': '부모 링크가 조인트를 통해 자식 링크에 가하는 힘·토크',
+                                  'reference_point': '자식측 조인트 앵커 (= 자식 링크 원점, localPos1=0 실측)',
+                                  'frame': '자식 링크 로컬',
+                                  'joint_local_pose_identity': True,
+                                  'wrist_supported_mass_kg': self.hand_mass,
+                                  'tcp_supported_mass_kg': self.hand_mass + self.tcp_mass}),
             'left_arm': dict(arm_block(self.robot_left, self.LEFT_CANONICAL_FROM_PHYSX,
                                        self.arm_joint_names + list(XHAND_LEFT_DEFAULT_JOINT_ORDER), self.init_qpos[0]),
                              articulation_prim=self.sim_config['left_articulation_prim'],
                              base_prim=self.sim_config['left_base_prim'],
                              T_world_base=self.robot_left_transformation.tolist(),
+                             gravity=self.gravity_cfg['left_arm'],
+                             gravity_compensation=self.gravity_cfg['compensation'],
                              role='홈 자세 유지(계획/제어 없음)'),
             'cameras': cams,
             'scene': {'scene_usd': self.sim_config['scene_usd'], 'table_height': self.table_height},
@@ -377,14 +490,20 @@ class PickPlaceEnv:
             self.world.reset()
             # 갓 저작된 rigid body는 첫 물리 스텝 이전의 pose/velocity 쓰기가 커밋되지 않는다
             # (Isaac 5.1 실측 — 6.0.1에서도 유지; 스텝 1회는 무해)
+            self._apply_gravity_ff()  # world.stop() 이 actuation force 를 지웠으므로 재인가
             self.world.step(render=False)
             self._authored_object_key = key
+            # COM 은 콜라이더 근사(convexHull/Decomposition/sdf)와 질량 가정에 따라 달라지므로 저작 후 실측한다
+            coms = self.object._rigid_prim_view.get_coms()
+            self.object_com_local = np.asarray(coms[0] if isinstance(coms, tuple) else coms,
+                                               dtype=np.float64).reshape(-1)[:3]
             self.object_info = {'mesh_path': mesh_path, 'scale': float(scale), 'mass': float(mass),
                                 'static_friction': float(friction[0]), 'dynamic_friction': float(friction[1]),
                                 'collision_approximation': approximation,
                                 'volume_scaled': float(mesh.volume) if mesh.is_watertight else None,
                                 'linear_damping': 0.1, 'angular_damping': 0.1,
-                                'contact_offset': 0.02, 'rest_offset': 0.0}
+                                'contact_offset': 0.02, 'rest_offset': 0.0,
+                                'com_mesh_origin': [float(v) for v in self.object_com_local]}
 
         self.object.set_world_pose(position=np.asarray(position, dtype=np.float64),
                                    orientation=np.asarray(orientation_wxyz, dtype=np.float64))
@@ -417,8 +536,7 @@ class PickPlaceEnv:
 
         for step in range(num_steps):
             self.apply_action(np.concatenate(self.init_qpos, axis=-1))
-            for _ in range(self.frame_skip):
-                self.world.step(render=False)
+            self._physics_substeps()
 
             if has_object and step + 1 >= min_steps:
                 lin_v = np.linalg.norm(self.object.get_linear_velocity())

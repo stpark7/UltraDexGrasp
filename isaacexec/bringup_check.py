@@ -9,6 +9,8 @@
   G3 홈 수렴: warm_up 후 |q-home| < 0.02 rad (양팔 전 관절)
   G4 물체 저작+정착: DGN 오브젝트 settle, 최종 z가 테이블 위(0.845 근방)
   G5 EE prim 포즈 읽기 + 카메라 프레임 캡처(PNG 저장)
+  G6 중력/F/T 정역학: 중력 on 이면 정지 시 |wrist F| = 손 질량·g (±5 %), |tcp F| = (손+tcp)·g,
+     중력보상으로 |q-home| < 1 mrad, arm_tau ≈ arm_tau_ff. 중력 off 설정이면 |wrist F| < 0.05 N
 """
 import json
 import os
@@ -61,6 +63,34 @@ def main():
     err_l = np.abs(ql - env.init_qpos[0]).max()
     err_r = np.abs(qr - env.init_qpos[1]).max()
     gate('G3_home', err_l < 0.02 and err_r < 0.02, f'err_l={err_l:.4f} err_r={err_r:.4f} rad')
+
+    # G6 중력/F/T 정역학 (물체 없는 홈 자세에서 — 손에 닿는 것이 없어야 자중만 잡힌다)
+    for _ in range(40):
+        env.step(np.concatenate(env.init_qpos, axis=-1), render=False)
+    st = env.get_state(link_wrenches=False)
+    f_wrist = float(np.linalg.norm(st['wrist_wrench'][:3]))
+    f_tcp = float(np.linalg.norm(st['tcp_wrench'][:3]))
+    if env.gravity_cfg['right_arm']:
+        exp_w = env.hand_mass * 9.81
+        exp_t = (env.hand_mass + env.tcp_mass) * 9.81
+        # 자중은 월드 +Z(중력 반대)로 손을 떠받치는 방향 — 링크 프레임으로 돌려 방향 일치 확인
+        R_hand = R.from_quat(st['wrist_pose'][3:], scalar_first=True).as_matrix()
+        cos = float(R_hand @ st['wrist_wrench'][:3] @ np.array([0., 0., 1.]) / max(f_wrist, 1e-9))
+        qerr = float(np.abs(st['arm_q'] - env.init_qpos[1][:6]).max())
+        tau_ok = True
+        detail_tau = 'compensation=none'
+        if 'arm_tau_ff' in st:
+            dtau = float(np.abs(st['arm_tau'] - st['arm_tau_ff']).max())
+            scale = max(float(np.abs(st['arm_tau_ff']).max()), 1e-9)
+            tau_ok = np.isfinite(st['arm_tau_ff']).all() and dtau < 0.05 * scale + 0.5
+            detail_tau = f'|arm_tau-ff|={dtau:.4f}'
+        ok6 = (abs(f_wrist - exp_w) < 0.05 * exp_w and abs(f_tcp - exp_t) < 0.05 * exp_t
+               and cos > 0.999 and qerr < 1e-3 and tau_ok)
+        gate('G6_gravity_statics', ok6,
+             f'|wristF|={f_wrist:.4f}/{exp_w:.4f} N |tcpF|={f_tcp:.4f}/{exp_t:.4f} N '
+             f'cos={cos:+.5f} qerr={qerr * 1000:.3f} mrad {detail_tau}')
+    else:
+        gate('G6_gravity_statics', f_wrist < 0.05, f'gravity off: |wristF|={f_wrist:.4f} N (< 0.05 기대)')
 
     # G4 물체 정착
     obj_root = config['objects']['root']
