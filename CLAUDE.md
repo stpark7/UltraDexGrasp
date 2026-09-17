@@ -26,7 +26,7 @@ sibling `rb_xhand_data_gen` project). Always run from the repo root.
 
 | env | contains | used by |
 |---|---|---|
-| `isaac601` | Isaac Sim 6.0.1 | `isaacexec.*`, `tools.replay_episode` (sim replay), `tools.gravity_ft_spike` |
+| `isaac601` | Isaac Sim 6.0.1 | `isaacexec.*`, `tools.replay_episode` (sim replay), `tools.gravity_ft_spike`, `tools.fingertip_tactile_spike` |
 | `bodex` | py3.10 + BODex + cuRobo + torch/scipy | `planner.*`, `tests/`, `tools.import_object`, `--check-only` replay |
 | `ultradexgrasp` | SAPIEN 3.0.0b1 stack (`requirements.txt`) | legacy `rollout.py` |
 
@@ -54,6 +54,7 @@ conda run -n isaac601 python -m isaacexec.bringup_check          # BRINGUP RESUL
 conda run -n bodex python planner/tools/validate_rb5_curobo.py   # VALIDATE_RB5 RESULT: ALL PASS
 conda run -n bodex python -m planner.tools.smoke_planner         # SMOKE_PLANNER RESULT: PASS
 conda run -n isaac601 python -m tools.gravity_ft_spike           # SPIKE RESULT: ...
+conda run -n isaac601 python -m tools.fingertip_tactile_spike    # SPIKE RESULT: ALL PASS (fingertip force / tactile channels)
 
 # --- validate recorded data ---
 conda run -n bodex python -m tools.replay_episode datasets/raw/<run> --check-only
@@ -73,7 +74,7 @@ conda activate ultradexgrasp && python rollout.py --hand 0 --object_scale_list '
 Pure-unit (no GPU, no Isaac), run in `bodex`:
 
 ```bash
-conda run -n bodex python -m unittest discover -s tests            # all (21 tests, <1 s)
+conda run -n bodex python -m unittest discover -s tests            # all (51 tests, <1 s)
 conda run -n bodex python -m unittest tests.test_collision_policy  # one module
 conda run -n bodex python -m unittest tests.test_pickplace_stage_policy.PickPlaceStagePolicyTest.test_close_uses_table_world_and_audits_actual_hand_motion
 RUN_CUROBO_GPU_REGRESSION=1 conda run -n bodex python -m unittest tests.test_recorded_bowl_collision_gpu
@@ -176,6 +177,19 @@ re-densifies the arm+hand path to 0.02 rad and re-checks it (`planner/collision_
 `_audit_stage_path`) are asserted stage-by-stage in `tests/test_pickplace_stage_policy.py`. Changing a
 stage's world or margin means updating those tests deliberately. No stage retries in an empty world.
 
+**`fingertip_force` changed meaning on 2026-09-17, and the tactile array is synthetic.** PhysX's contact
+report/tensor net force is normal-only and its friction anchors read ≈0 for the SDF finger pads (2026-09-15 spike:
+friction/normal 1.6e-4, object force balance short by 7–37 N), so `fingertip_force` is now derived from each
+distal link's (`*_link2`) incoming-joint reaction minus the subtree weight — `isaacexec/tactile_model.py::action_wrench`,
+same validated path as `wrist_wrench`. It is expressed in the **link2 frame** with **finger→environment** sign
+(`fingertip_force_source: 'joint_reaction'`, `tactile_sign`), and the old world-frame normal-only PhysX value is
+kept as `fingertip_physx_normal_force`. Old runs lack these keys and their `fingertip_force` is the PhysX value.
+The 120-taxel `tactile_force` is the resultant distributed over `asset/tactile/taxels_right.npz` by penetration
+geometry (Winkler with relative gap; CoP-kernel fallback) — it always sums to `fingertip_force` exactly, but taxel
+shape/stiffness are assumptions, not physics. All of it is a pure observer (reads only), so it cannot change yield;
+`tools/fingertip_tactile_spike.py` T6 proves bit-identical trajectories with it on/off. The layout file lists fingers
+as `[index mid ring pinky thumb]`; `TaxelLayout.load` reorders to `FINGER_NAMES` — never index it raw.
+
 **Gravity is on for the right arm** (`sim.gravity`) so wrist/tcp wrenches read real self-weight
 (≈10.93 N at rest). Position PD alone sags ~1 mm, so PhysX generalized gravity force is re-applied as
 `set_joint_efforts` **every physics substep** (it is actuation force: not clipped by drive `maxForce`,
@@ -207,7 +221,8 @@ Extensively commented (Korean) — the knobs that change behavior most: `objects
 `--object-set`, `objects.scale_by_code` + `collision_by_code` (concave meshes need
 `convexDecomposition`), `planner.num_plans` / `max_candidates_try` / `grasp_min_sep_*` (grasp
 diversity), `record.cameras` (head only by default; each enabled camera costs render time and disk),
-`record.link_wrenches` (doubles `episode.npz`), `run.{episodes_per_object,successes_per_object,
+`record.link_wrenches` (doubles `episode.npz`), `tactile.{enable,skin_k,on_pad_tol,f_min}` (fingertip/tactile
+observer; `enable: false` drops all `fingertip_*`/`tactile_*` keys), `run.{episodes_per_object,successes_per_object,
 scale_fallback*}`.
 
 `env/config/env.yaml` configures the legacy SAPIEN pipeline only.

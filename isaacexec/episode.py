@@ -29,9 +29,13 @@ import subprocess
 
 import numpy as np
 
+from isaacexec.tactile_model import TACTILE_SIGN  # numpy 만 (Isaac 무관)
+
 STAGE_NAMES = ['approach', 'close', 'squeeze', 'lift', 'transport', 'lower', 'release', 'retreat', 'settle']
 FRAME_CONVENTION = 'obs_before_action'  # episode.npz frame_convention 값 (없으면 구 규약 'obs_after_action')
 VEL_REFERENCE = 'link_origin'  # episode.npz vel_reference 값 (없으면 구 규약 'com' — PhysX 원값)
+# episode.npz fingertip_force_source 값 (없으면 구 규약 'physx_net_contact' — 월드, 법선만, 지금의 fingertip_physx_normal_force)
+FINGERTIP_FORCE_SOURCE = 'joint_reaction'
 STAGE_SETTLE = 8
 FINGER_NAMES = ['thumb', 'index', 'mid', 'ring', 'pinky']
 
@@ -45,7 +49,7 @@ SPEC = {
     'state':            ['(T,18)', 'rad', '-', '관절 위치 측정 = 팔 6 ‖ 손 12 (정책용 proprioception). action[i] 를 넣기 직전 값'],
     'object_pose':      ['(T,7)', 'm, quat wxyz', 'world', '물체 rigid body 원점 pose (원점 = simplified.obj 원점, 스케일 베이크)'],
     'arm_q':            ['(T,6)', 'rad', '-', 'RB5 팔 관절 위치 측정 (arm_joint_names 순서)'],
-    'wrist_pose':       ['(T,7)', 'm, quat wxyz', 'world', 'right_hand_link(손 루트, cuRobo ee_link) pose'],
+    'wrist_pose':       ['(T,7)', 'm, quat wxyz', 'world', 'right_hand_link(손 루트) pose. 회전은 USD right_hand_link 프레임 — URDF/cuRobo ee_link 대비 상수 180° 회전(R=[[0,1,0],[1,0,0],[0,0,-1]], 2026-09-15 실측), 위치는 같다'],
     'hand_q':           ['(T,12)', 'rad', '-', 'XHand 관절 위치 측정 (hand_joint_names 순서)'],
     'tcp_pose':         ['(T,7)', 'm, quat wxyz', 'world', 'tcp 링크(RB5 플랜지, 손 마운트 부모) pose'],
     'left_q':           ['(T,18)', 'rad', '-', '왼팔(팔6+손12) 관절 위치 측정 (홈 유지)'],
@@ -58,7 +62,14 @@ SPEC = {
     'left_qd':          ['(T,18)', 'rad/s', '-', '왼팔 관절 속도 측정'],
     'wrist_wrench':     ['(T,6)', 'N, N·m', 'right_hand_link local', 'tcp→right_hand_link 고정조인트(attach_right_hand) 반력 [fx fy fz tx ty tz] = 손목 F/T 센서 등가. 부호 = 부모(tcp)가 자식(손)에 가하는 힘·토크, 기준점은 자식 링크 원점. 중력 on 이면 정지 시 |f| = 손 질량·g (robot_cfg.right_arm.hand_mass_kg)'],
     'tcp_wrench':       ['(T,6)', 'N, N·m', 'tcp local', 'link6→tcp 고정조인트(tcp_joint) 반력 = 플랜지 F/T. wrist_wrench 와 같은 규약이며 지탱 질량은 손 + tcp(F/T 커플러) = robot_cfg.right_arm.wrench_frame.tcp_supported_mass_kg'],
-    'fingertip_force':  ['(T,5,3)', 'N', 'world', '손가락별 원위지(link2 + tip) net contact force 합 (finger_names 순서; 물체뿐 아니라 테이블 접촉도 포함)'],
+    'fingertip_force':  ['(T,5,3)', 'N', 'link2 local', '손가락별 손끝(원위지 link2)이 환경(물체·테이블)에 가하는 접촉 합력 = 법선+마찰 (finger_names 순서). 출처 = link2 incoming joint 반력에서 서브트리 자중을 뺀 값(fingertip_force_source). 월드로는 R(fingertip_pose) @ f. |f| < tactile.f_min 이면 무접촉. 2026-09-17 이전 run 은 의미가 다르다(fingertip_physx_normal_force 참조)'],
+    'fingertip_cop':    ['(T,5,3)', 'm', 'link2 local', '압력중심 = 접촉 wrench (fingertip_wrench 기반 F, M) 의 작용선이 taxel 격자와 만나는 점. 무접촉이면 NaN'],
+    'fingertip_wrench': ['(T,5,6)', 'N, N·m', 'link2 local', 'link2 incoming joint(joint2) 반력 원값 [fx fy fz tx ty tz] — wrist_wrench 와 같은 규약(부모→자식, 자식 원점·자식 프레임). fingertip_force 의 출처'],
+    'fingertip_pose':   ['(T,5,7)', 'm, quat wxyz', 'world', '손가락별 link2(원위지) pose — fingertip_force/cop/tactile 을 월드로 옮길 때'],
+    'tactile_force':    ['(T,5,120,3)', 'N', 'taxel local [n, t1, t2]', '손가락별 120 taxel 힘(합성): fingertip_force 를 접촉 기하로 taxel 에 분배. n 성분 = 누를 때 양수(tactile_sign). 링크 프레임에서 Σ_i f_i = fingertip_force 항등. taxel 위치/프레임 = run assets/tactile/taxels_right.npz (12 둘레 × 10 축, index = circ*10 + axial)'],
+    'tactile_status':   ['(T,5)', 'bitmask', '-', '1 contact, 2 geometry(침투 기하 Winkler 분배), 4 cop_kernel(기하 없음/불신 → CoP 가우시안), 8 bottomed(δ > skin_h), 16 off_grid(작용선이 격자에서 멀다), 32 cop_mismatch(기하 패치 중심과 CoP 가 멀다 = 한 링크에 접촉 둘 이상, 단일 압력중심 없음) — isaacexec/tactile_model.py STATUS_BITS'],
+    'tactile_diag':     ['(T,5,3)', 'm', '-', '진단 [최심 taxel 부호거리 gap_min, 작용선-격자 거리, Winkler 침하 δ]. 열별로 NaN = 해당 없음(무접촉 / 기하 없음 / geometry 분배가 아님)'],
+    'fingertip_physx_normal_force': ['(T,5,3)', 'N', 'world', '(선택, record.fingertip_contact_forces) PhysX net contact force (link2+tip, 환경→손끝, 법선 성분만 — SDF 패드 쌍의 마찰은 리포트에 안 잡힘). 2026-09-17 이전 run 에서는 이 값이 fingertip_force 였다'],
     'arm_tau':          ['(T,6)', 'N·m', '-', '팔 관절 토크 (PhysX measured joint effort, 드라이브+중력보상+구속 합). 중력 on 이면 정지 시 arm_tau ≈ arm_tau_ff'],
     'hand_tau':         ['(T,12)', 'N·m', '-', '손 관절 토크 측정'],
     'arm_tau_ff':       ['(T,6)', 'N·m', '-', '(선택, sim.gravity.compensation=feedforward) 팔 중력보상 피드포워드 토크 = 마지막 물리 서브스텝의 PhysX generalized gravity force'],
@@ -66,7 +77,7 @@ SPEC = {
     'camera_pose_<cam>': ['(T,7)', 'm, quat wxyz', 'world (ROS optical: +Z forward, +Y down)', '카메라 pose, 매 프레임 (핀홀 역투영용; 고정 카메라도 기록)'],
     'link_wrench':      ['(T,L,6)', 'N, N·m', 'link local', '(선택, record.link_wrenches) 오른팔 articulation 전 링크 incoming joint 반력 (link_names 순서)'],
     'stage_names':      ['(9,)', '-', '-', 'stage_id 의 이름'],
-    'finger_names':     ['(5,)', '-', '-', 'fingertip_force 의 손가락 순서'],
+    'finger_names':     ['(5,)', '-', '-', 'fingertip_* / tactile_* 의 손가락 순서 (thumb index mid ring pinky)'],
     'arm_joint_names':  ['(6,)', '-', '-', 'RB5 팔 관절 이름(canonical 순서)'],
     'hand_joint_names': ['(12,)', '-', '-', 'XHand 관절 이름(XHAND default 순서)'],
     'state_names':      ['(18,)', '-', '-', 'action/state/left_* 의 열 이름 = arm_joint_names + hand_joint_names'],
@@ -79,11 +90,16 @@ SPEC = {
     'frame_skip':       ['()', '-', '-', '제어 스텝당 물리 스텝 수'],
     'frame_convention': ['()', '-', '-', "프레임 정렬 규약. 'obs_before_action' = state/영상 i 는 action[i] 를 넣기 직전의 관측(2026-09-16~). 이 키가 없는 구 데이터는 'obs_after_action' = i 가 action[i] 실행 직후"],
     'vel_reference':    ['()', '-', '-', "object_vel/wrist_vel/tcp_vel 선속도의 기준점. 'link_origin' = 각 pose 와 같은 점(링크 원점/메쉬 원점, 2026-09-16~). 이 키가 없는 구 데이터는 'com' = PhysX 원값(COM 기준)이라 pose 미분과 어긋난다 — 되돌리려면 robot_cfg.right_arm.vel_frame.com_local / meta.object_physics.com_mesh_origin 로 v_com = v_origin + w x (R @ com_local)"],
+    'fingertip_force_source': ['()', '-', '-', "fingertip_force 의 출처. 'joint_reaction' = link2 incoming joint 반력 기반, link2 로컬, 법선+마찰 (2026-09-17~). 이 키가 없는 구 데이터의 fingertip_force 는 PhysX net contact force(월드, 환경→손끝, 법선만) = 지금의 fingertip_physx_normal_force"],
+    'tactile_sign':     ['()', '-', '-', "'finger_on_environment' — fingertip_force/tactile_force 는 손끝이 환경에 가하는 힘 (센서가 받는 힘은 부호 반전)"],
 }
-# 설정에 따라 없을 수 있는 키 (record.link_wrenches / record.fingertip_contact_forces / sim.gravity.compensation)
-# frame_convention 은 2026-09-16 부터 기록 — 구 데이터엔 없으므로 필수에서 뺀다
+# 설정에 따라 없을 수 있는 키 (record.link_wrenches / record.fingertip_contact_forces / sim.gravity.compensation / tactile.enable)
+# frame_convention 은 2026-09-16 부터, fingertip_*·tactile_* 는 2026-09-17 부터 기록 — 구 데이터엔 없으므로 필수에서 뺀다
 OPTIONAL_KEYS = ('link_wrench', 'link_names', 'fingertip_force', 'arm_tau_ff', 'hand_tau_ff', 'frame_convention',
-                 'vel_reference')
+                 'vel_reference', 'fingertip_cop', 'fingertip_wrench', 'fingertip_pose', 'tactile_force',
+                 'tactile_status', 'tactile_diag', 'fingertip_physx_normal_force', 'fingertip_force_source', 'tactile_sign')
+# 무접촉 프레임에서 NaN 이 정상인 키 (replay_episode --check-only 의 finite 검사 예외)
+NAN_OK_KEYS = ('fingertip_cop', 'tactile_diag')
 
 DEPTH_SPEC = {  # videos/<cam>_depth.npz
     'depth':       ['(T,H,W)', 'mm (uint16)', 'camera', 'distance_to_image_plane. 0 = 무효/클리핑 밖'],
@@ -194,7 +210,13 @@ class EpisodeRecorder:
             if key in b:
                 out[key] = f32(key)
         if 'fingertip_contact_force' in b:
-            out['fingertip_force'] = f32('fingertip_contact_force')
+            out['fingertip_physx_normal_force'] = f32('fingertip_contact_force')
+        if 'fingertip_force' in b:
+            for key in ('fingertip_wrench', 'fingertip_force', 'fingertip_cop', 'fingertip_pose', 'tactile_force', 'tactile_diag'):
+                out[key] = f32(key)
+            out['tactile_status'] = b['tactile_status'].astype(np.uint8)
+            out['fingertip_force_source'] = np.array(FINGERTIP_FORCE_SOURCE)
+            out['tactile_sign'] = np.array(TACTILE_SIGN)
         if 'link_wrench' in b:
             out['link_wrench'] = f32('link_wrench')
             out['link_names'] = np.array(self.env.right_body_names)

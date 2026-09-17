@@ -15,7 +15,8 @@ launch_app()
 import numpy as np
 import yaml
 
-from isaacexec.episode import DEPTH_SPEC, FRAME_CONVENTION, SPEC, VEL_REFERENCE, execute_plan, judge
+from isaacexec.episode import (DEPTH_SPEC, FINGERTIP_FORCE_SOURCE, FRAME_CONVENTION, SPEC, TACTILE_SIGN, VEL_REFERENCE,
+                               execute_plan, judge)
 from isaacexec.pickplace_env import PickPlaceEnv
 
 
@@ -30,7 +31,9 @@ def do_robot_cfg(env, cmd, config):
     # frame_convention / vel_reference: 데모마다 episode.npz 에도 들어가지만, run 폴더만 봐도 규약을 알 수 있게 여기에도 남긴다
     return {'ok': True, 'robot_cfg': env.get_robot_cfg(),
             'schema': {'episode.npz': SPEC, 'videos/<cam>_depth.npz': DEPTH_SPEC,
-                       'frame_convention': FRAME_CONVENTION, 'vel_reference': VEL_REFERENCE}}
+                       'frame_convention': FRAME_CONVENTION, 'vel_reference': VEL_REFERENCE,
+                       'fingertip_force_source': FINGERTIP_FORCE_SOURCE if env.tactile_enabled else None,
+                       'tactile_sign': TACTILE_SIGN if env.tactile_enabled else None}}
 
 
 def do_reset(env, cmd, config):

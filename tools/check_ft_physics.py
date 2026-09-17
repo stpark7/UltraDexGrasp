@@ -494,8 +494,18 @@ def analyze_episode(gdir, ctx):
     disp = vnorm(op[:, :3] - op[0, :3])
     ov_fd = ddt(op[:, :3], dt)                                    # 물체 속도는 pose 유한차분으로
     ov = f('object_vel') if 'object_vel' in keys else None
-    has_tip = 'fingertip_force' in keys
-    tip = f('fingertip_force') if has_tip else np.zeros((T, len(FINGER_NAMES), 3))
+    # 이 도구의 손끝 검사(F1~F3)는 '월드 프레임, 환경→손끝, 법선' 인 PhysX net contact force 를 전제로 만들어졌다.
+    # 2026-09-17 부터 그 채널은 fingertip_physx_normal_force 이고 fingertip_force 는 link2 로컬·손끝→환경·법선+마찰이다
+    # (isaacexec/episode.py fingertip_force_source). 새 run 에서는 PhysX 채널을 쓰고, 없으면 새 채널을 월드로 돌려 부호를 맞춘다.
+    if 'fingertip_physx_normal_force' in keys:
+        has_tip, tip = True, f('fingertip_physx_normal_force')
+    elif 'fingertip_force' in keys and 'fingertip_force_source' in keys and 'fingertip_pose' in keys:
+        has_tip = True
+        Rf = quat_to_mat(f('fingertip_pose')[..., 3:].reshape(-1, 4)).reshape(T, len(FINGER_NAMES), 3, 3)
+        tip = -np.einsum('tfij,tfj->tfi', Rf, f('fingertip_force'))   # 손끝→환경(링크) → 환경→손끝(월드)
+    else:
+        has_tip = 'fingertip_force' in keys
+        tip = f('fingertip_force') if has_tip else np.zeros((T, len(FINGER_NAMES), 3))
     tipn = vnorm(tip)
     tip_max, tip_sum, S = tipn.max(1), tipn.sum(1), tip.sum(1)
     contact = tip_max >= FREE_TIP_N

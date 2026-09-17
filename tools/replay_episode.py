@@ -29,8 +29,10 @@ import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-from isaacexec.episode import (FRAME_CONVENTION, OPTIONAL_KEYS, SPEC, STAGE_NAMES, STAGE_SETTLE,  # noqa: E402
-                               VEL_REFERENCE)  # (Isaac 불필요)
+from isaacexec.episode import (FRAME_CONVENTION, NAN_OK_KEYS, OPTIONAL_KEYS, SPEC, STAGE_NAMES,  # noqa: E402
+                               STAGE_SETTLE, VEL_REFERENCE)  # (Isaac 불필요)
+from isaacexec.tactile_model import (ST_BOTTOMED, ST_CONTACT, ST_COP_KERNEL, ST_GEOMETRY, ST_OFF_GRID,  # noqa: E402
+                                     TaxelLayout, taxel_forces_to_link)
 
 REQUIRED_KEYS = [k for k in SPEC if '<cam>' not in k and k not in OPTIONAL_KEYS]
 CAMERA_KEY_PREFIXES = ('camera_pose_', 'camera_intrinsics_', 'camera_resolution_')
@@ -223,7 +225,7 @@ def check_episode(gdir, plan_dir=None):
         sp = _spec_for(k)
         if sp is not None and sp[0].startswith('(T') and (a.ndim == 0 or a.shape[0] != N):
             issues.append(f'{k}: length {a.shape} != N={N}')
-        if a.dtype.kind == 'f' and not np.isfinite(a).all():
+        if a.dtype.kind == 'f' and k not in NAN_OK_KEYS and not np.isfinite(a).all():
             issues.append(f'{k}: non-finite values')
     for k in ('action', 'state'):
         if ep[k].shape[1:] != (18,):
@@ -339,6 +341,8 @@ def check_episode(gdir, plan_dir=None):
         f = np.linalg.norm(ep['fingertip_force'], axis=-1)  # (N,5)
         grasp = (sid >= 2) & (sid <= 5)
         info['fingertip_force_max_N_during_grasp'] = [round(float(v), 3) for v in f[grasp].max(axis=0)] if grasp.any() else None
+    if 'tactile_force' in keys:
+        check_tactile(gdir, ep, sid, issues, warnings, info)
     if 'wrist_wrench' in keys:
         wf = np.linalg.norm(ep['wrist_wrench'][:, :3], axis=-1)
         info['wrist_force_max_N'] = round(float(wf.max()), 3)
@@ -359,6 +363,115 @@ def check_episode(gdir, plan_dir=None):
                     warnings.append(f'gravity off: 정착 구간 손목 힘 {rest_med:.2f} N > 1 N')
     info['warnings'] = warnings
     return issues, info
+
+
+def _tactile_layout_of(gdir):
+    """run/assets/tactile/*.npz (driver 가 복사) → TaxelLayout, 없으면 None."""
+    run_dir = find_run_dir(gdir)
+    if not run_dir:
+        return None
+    cands = sorted(glob.glob(os.path.join(run_dir, 'assets', 'tactile', '*.npz')))
+    if not cands:
+        return None
+    finger_names = None
+    return TaxelLayout.load(cands[0], finger_names or [str(s) for s in np.load(cands[0])['finger_order']])
+
+
+def check_tactile(gdir, ep, sid, issues, warnings, info):
+    """손끝 힘/촉각 채널 일관성 (데이터만으로 검사 가능한 항등식들).
+
+    - 합력 항등: 링크 프레임에서 Σ_i f_i == fingertip_force (float32 오차 이내), 접촉 프레임 전부
+    - 무접촉(status&1 == 0) 이면 촉각 전부 0, CoP NaN, |fingertip_force| < f_min
+    - 접촉이면 CoP 유한
+    - 통계: 접촉/기하/커널/off_grid/bottomed 비율, approach 단계 최대 |F| (닿을 게 없어야 함 → 경고),
+      PhysX 법선 채널이 있으면 |F|/|F_physx| 와 방향 cos (마찰이 포함되므로 비율 ≥ 1 근처, cos > 0.5 기대)
+    """
+    F = ep['fingertip_force'].astype(np.float64)            # (N,5,3) link
+    tac = ep['tactile_force'].astype(np.float64)            # (N,5,120,3)
+    st = ep['tactile_status'].astype(int)                   # (N,5)
+    cop = ep['fingertip_cop'].astype(np.float64)
+    N, nf = st.shape
+    contact = (st & ST_CONTACT) > 0
+    rc = _robot_cfg_of(gdir) or {}
+    tcfg = (rc.get('tactile') or {})
+    f_min = float((tcfg.get('model') or {}).get('f_min', 0.2))
+    fn = np.linalg.norm(F, axis=-1)
+    layout = None
+    try:
+        layout = _tactile_layout_of(gdir)
+    except Exception as e:  # 레이아웃이 깨졌으면 항등 검사만 건너뛰고 알린다
+        warnings.append(f'tactile layout unreadable: {e}')
+    if layout is None:
+        warnings.append('tactile layout npz not found under run/assets/tactile — Σ 항등 검사 생략')
+    else:
+        names = [str(s) for s in ep['finger_names']]
+        if layout.finger_names != names:
+            order = [layout.finger_names.index(n) for n in names]
+            layout = TaxelLayout(layout.pos[order], layout.normal[order], layout.tan1[order], layout.tan2[order],
+                                 layout.area[order], names, [layout.link_names[i] for i in order], layout.sha1)
+        # Σ_i (t_n n_i + t_1 t1_i + t_2 t2_i) 를 프레임·손가락 전체에 대해 한 번에
+        back = (tac[..., 0:1] * layout.normal[None] + tac[..., 1:2] * layout.tan1[None]
+                + tac[..., 2:3] * layout.tan2[None]).sum(axis=2)                       # (N,5,3)
+        err = np.linalg.norm(back - F, axis=-1)
+        tol = 2e-3 + 2e-3 * fn                                                        # float32 저장 오차 여유
+        bad = err > tol
+        info['tactile_sum_err_max_N'] = round(float(err.max()), 5) if err.size else 0.0
+        if bad.any():
+            i, j = np.argwhere(bad)[0]
+            issues.append(f'tactile Σ ≠ fingertip_force: {int(bad.sum())} (frame,finger) 초과, 예 frame {i} {names[j]} '
+                          f'err {err[i, j]:.4f} N (|F| {fn[i, j]:.3f})')
+    # 무접촉 ↔ 0/NaN, 접촉 ↔ CoP 유한
+    tac_abs = np.abs(tac).sum(axis=(2, 3))                                            # (N,5)
+    nc = ~contact
+    if (tac_abs[nc] > 0).any():
+        issues.append(f'tactile nonzero without contact bit: {int((tac_abs[nc] > 0).sum())}')
+    if (fn[nc] >= f_min).any():
+        issues.append(f'|fingertip_force| ≥ f_min({f_min}) but contact bit unset: {int((fn[nc] >= f_min).sum())}')
+    if (fn[contact] < f_min).any():
+        issues.append(f'contact bit set but |fingertip_force| < f_min: {int((fn[contact] < f_min).sum())}')
+    if not np.isfinite(cop[contact]).all():
+        issues.append('fingertip_cop non-finite on contact frames')
+    if np.isfinite(cop[nc]).any():
+        issues.append('fingertip_cop finite on no-contact frames (expected NaN)')
+    if (tac_abs[contact] == 0).any():
+        issues.append(f'contact frames with all-zero tactile: {int((tac_abs[contact] == 0).sum())}')
+    n_c = int(contact.sum())
+    info['tactile_contact_frames_frac'] = round(n_c / max(N * nf, 1), 4)
+    if n_c:
+        stc = st[contact]
+        info['tactile_status_frac'] = {
+            'geometry': round(float(((stc & ST_GEOMETRY) > 0).mean()), 3),
+            'cop_kernel': round(float(((stc & ST_COP_KERNEL) > 0).mean()), 3),
+            'bottomed': round(float(((stc & ST_BOTTOMED) > 0).mean()), 3),
+            'off_grid': round(float(((stc & ST_OFF_GRID) > 0).mean()), 3)}
+        act = (np.abs(tac[contact]).sum(axis=-1) > 0).sum(axis=-1)                   # 접촉당 활성 taxel 수
+        info['tactile_active_taxels_median'] = int(np.median(act))
+    grasp = (sid >= 2) & (sid <= 5)
+    if grasp.any():
+        info['fingertip_contact_frac_during_grasp'] = [round(float(v), 3) for v in contact[grasp].mean(axis=0)]
+    approach = sid == 0
+    if approach.any():
+        fa = float(fn[approach].max())
+        info['fingertip_force_max_N_approach'] = round(fa, 3)
+        if fa > 2.0:
+            warnings.append(f'approach 단계 손끝 힘 {fa:.2f} N (닿을 것이 없어야 함 — 물체/테이블 조기 접촉?)')
+    if 'fingertip_physx_normal_force' in set(ep.files) and 'fingertip_pose' in set(ep.files):
+        from isaacexec.tactile_model import quat_wxyz_to_mat
+        Fp = ep['fingertip_physx_normal_force'].astype(np.float64)                   # world, 환경→손끝, 법선만
+        fpn = np.linalg.norm(Fp, axis=-1)
+        m = (fpn > 2.0) & contact
+        if m.any():
+            q = ep['fingertip_pose'][..., 3:].astype(np.float64)
+            Fw = np.zeros_like(F)
+            for i, j in np.argwhere(m):
+                Fw[i, j] = quat_wxyz_to_mat(q[i, j]) @ F[i, j]
+            cos = np.sum(Fw[m] * (-Fp[m]), axis=-1) / (fn[m] * fpn[m])
+            ratio = fn[m] / fpn[m]
+            info['fingertip_vs_physx_normal'] = {'frames': int(m.sum()), 'cos_median': round(float(np.median(cos)), 3),
+                                                 'ratio_median': round(float(np.median(ratio)), 3),
+                                                 'ratio_p10': round(float(np.percentile(ratio, 10)), 3)}
+            if np.median(cos) < 0.5:
+                warnings.append(f'fingertip_force 방향이 PhysX 법선과 어긋남 (cos 중앙값 {np.median(cos):.2f})')
 
 
 def print_summary(reports):

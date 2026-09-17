@@ -273,6 +273,27 @@ def copy_object_asset(obj_dir, dst_dir):
     return copied
 
 
+def copy_tactile_layout(config, data_dir):
+    """tactile.enable 이면 taxel 레이아웃(npz + 같은 이름의 사이드카 json/png)을 run/assets/tactile/ 로 복사.
+    episode.npz 의 tactile_force (T,5,120,3) 를 해석하려면 이 파일이 필요하다(taxel 위치/프레임)."""
+    tcfg = config.get('tactile') or {}
+    layout = tcfg.get('layout')
+    if not tcfg.get('enable', True) or not layout:
+        return []
+    src = os.path.join(REPO, layout)
+    if not os.path.exists(src):
+        raise FileNotFoundError(f'tactile.layout not found: {src}')
+    dst_dir = os.path.join(data_dir, 'assets', 'tactile')
+    os.makedirs(dst_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    copied = []
+    for name in sorted(os.listdir(os.path.dirname(src))):
+        if name.startswith(stem) and name.endswith(('.npz', '.json', '.png')):
+            shutil.copy2(os.path.join(os.path.dirname(src), name), os.path.join(dst_dir, name))
+            copied.append(name)
+    return copied
+
+
 def choose_scale_and_pose(obj_dir, preferred_scale, rng, fixed_scale=None):
     """scale 과 안정 자세(tabletop_pose) 선택. fixed_scale(objects.scale_by_code) 이 있으면 클램핑 없이
     그 값을 쓰고 자세는 index 0 (import_object 가 저작 자세를 0번에 둔다). 요(yaw)는 항상 랜덤."""
@@ -338,6 +359,7 @@ def main():
         raise RuntimeError(f"robot_cfg failed: {rc.get('reason')}")
     write_json_atomic(os.path.join(data_dir, 'robot_cfg.json'), rc['robot_cfg'])
     write_json_atomic(os.path.join(data_dir, 'schema.json'), rc['schema'])
+    copy_tactile_layout(config, data_dir)
 
     ws = config['pickplace']['pick_workspace']
     place_xy = config['pickplace']['place_xy']

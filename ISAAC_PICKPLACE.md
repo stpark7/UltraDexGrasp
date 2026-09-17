@@ -117,10 +117,10 @@ squeeze q를 사용한다. 빈 월드나 다른 손 자세로 재시도하지 �
   close 단계는 빈 월드로 계획하므로
   손가락이 테이블을 누르는 데모가 있고, 그때 손목 반력이 100~300 N 으로 0.3 s 정도 지속된다. 실물이면 하드웨어
   컴플라이언스로 훨씬 작게 찍힐 힘이라, 데이터 필터링 지표로 쓸 수 있다(`replay_episode --check-only` 의 `wrist_force_max_N`).
-- 손끝: `RigidPrim(track_contact_forces=True)` 로 손가락 원위지 link2+tip net contact force(월드) → `fingertip_force`.
+- 손끝(2026-09-17 변경): `fingertip_force` 는 원위지 link2 의 **incoming joint 반력에서 서브트리 자중·관성을 뺀 접촉 합력**
+  (법선+마찰, link2 로컬, 손끝→환경 부호) — 아래 "손끝 힘 + 촉각" 절. PhysX `RigidPrim(track_contact_forces=True)` 의
+  link2+tip net contact force(월드, 법선만)는 `fingertip_physx_normal_force` 로 이름을 바꿔 계속 남긴다.
   `get_net_contact_forces(dt=physics_dt)` — dt 를 안 넘기면 스텝당 임펄스(N·s)가 나와 240배 작게 읽힌다.
-  `*_tip` 링크는 콜라이더는 있으나 질량이 5.65e-6 kg 이라 tip 고정조인트 반력이 의미 없다 — 기록하지 않고
-  접촉력만 원위지(link2)와 합산한다.
   PhysX 텐서 API 는 센서 패턴이 리스트면 필터도 같은 길이의 리스트-of-리스트여야 한다(`[[]]*n`),
   안 맞추면 `sensor_count` NoneType 에러.
 - 카메라: `record.cameras` 로 head / wrist_right(`right_arm/geom/tcp/tool_camera`) / wrist_left 각각 rgb/depth 토글.
@@ -203,6 +203,49 @@ wrist 10.9339 N = 손 1.1146 kg × g, tcp 14.3346 N = (손 + tcp 커플러 0.346
 스모크(`rec_smoke_grav`, core_can): 정착 구간 `|f|` = 10.930 N(= 손 자중), 이송 중 거의 정지한 프레임 11.5 N
 (= 손 + 물체), 추종 오차 0.193 rad 로 중력 off 기준선과 동급, replay 비트 일치(0.00 mm). 중력 off 로 기록된
 옛 run 은 자기 `config.yaml` 의 `disable_robot_gravity` 로 그대로 재생된다(3/3 비트 일치 확인).
+
+## 손끝 힘 + 120 taxel 촉각 (2026-09-17)
+
+요구 항목 "fingertip force(압력중심 기준 합력, 손가락당 벡터 1개)" 와 "tactile array 120D per finger" 를 채웠다.
+구현은 `isaacexec/tactile_model.py`(순수 numpy) + `PickPlaceEnv._fingertip_state`, 스키마 설명은 `datasets/README.md` §5.
+**순수 관찰자**다 — 물리 설정·콜라이더·뷰를 추가하지 않고 PhysX 가 이미 계산한 값만 읽는다.
+
+**왜 PhysX 접촉 리포트가 아니라 joint 반력인가.** 2026-09-15 스파이크(`tools/contact_api_spike.py`, run `ft_validate_0915`)에서
+텐서 `get_net_contact_forces` 와 full contact report 의 손가락 값은 법선 성분뿐이고, SDF 패드–물체 쌍의 마찰 앵커 임펄스가 0 으로
+나왔다(마찰/법선 1.6e-4). 그 값으로는 파지 중 물체 힘평형이 7~37 N 모자랐다. 반면 link2 의 incoming joint 반력(`get_measured_joint_forces`
+행 — `wrist_wrench` 와 같은 경로)은 서브트리(link2 + tip + rotaback_link2)에 걸리는 모든 외력의 합이라, 자중과 관성을 빼면 접촉 wrench 가
+법선+마찰 포함으로 정확히 나온다: `F = F_j + m_sub (g − a_com)_local`, `M = T_j + c_sub × (m_sub (g − a_com)_local)`.
+link2 joint 의 `localPos1=0`/`localRot1=identity` 를 USD 에서 실측했고, 무접촉 홈 자세에서 측정 반력이 서브트리 정역학과 소수점
+5자리까지 일치해 잔차가 정확히 0 이다(`fingertip_tactile_spike` T1, 브링업 G7). 관성항은 PhysX `get_link_accelerations`(COM 선가속도)로
+뺀다 — 안 빼면 엄지(0.037 kg)가 빠른 접근 중 0.22~0.25 N 을 "접촉" 으로 읽는다.
+
+**채널.** `fingertip_wrench (T,5,6)` 원값, `fingertip_force (T,5,3)` link2 로컬·손끝→환경, `fingertip_cop (T,5,3)` 작용선 ∩ taxel 격자,
+`fingertip_pose (T,5,7)`, `tactile_force (T,5,120,3)` taxel 프레임 [n,t1,t2], `tactile_status (T,5)` 비트, `tactile_diag (T,5,3)`.
+레이아웃은 2026-08-17 생성분 `asset/tactile/taxels_right.npz`(`*_soft` 패드 표면, 12 둘레 × 10 축, 손가락 순서를 이름으로 재정렬)를
+그대로 쓰고 run 의 `assets/tactile/` 로 복사한다. 촉각은 합력 F 를 taxel 침투 기하(Winkler, 최심 taxel 기준 상대 갭)로 나눈 **합성**
+신호이며 어느 경로든 Σ_i f_i = F 가 항등이다. 물체 기하는 콜라이더 근사에 대응하는 볼록 합집합(convexHull → simplified 헐 1개,
+convexDecomposition → coacd 조각 69개) — PhysX cook 헐과 +1.1~2.9 mm 오프셋이 있어(ycb_mug 실측) `on_pad_tol` 을 4 mm 로 두고
+상대 갭이 흡수하게 했다.
+
+**검증 (`conda run -n isaac601 python -m tools.fingertip_tactile_spike`, ft_validate_0915 의 can g00 + mug g00/g02 계획 재실행):**
+
+| 항목 | 결과 |
+|---|---|
+| 무접촉 홈 잔차 | 5 손가락 모두 0.0000 N (원값 0.18/0.37 N = 서브트리 자중) |
+| PhysX 법선 채널 대조 (\|F_physx\| > 2 N 프레임) | cos(F, −F_physx) 중앙값 0.93~0.95, \|F\|/\|F_physx\| 중앙값 1.03~1.06 (마찰만큼 큼), 어긋난 프레임 0 |
+| 들어 올린 can 정지 파지 물체 힘평형 | 손끝 5개 합력 + m g 잔차 0.08 N / Σ\|F\| 134 N = 0.06 % (관성 보정 전 0.28 N) |
+| approach(무접촉) 최대 \|F\| | 0.000 N (관성 보정 전 엄지 0.25 N) |
+| 촉각 Σ 항등 | 상대오차 6e-8 |
+| 분배 경로 | geometry 99~100 %, 활성 taxel 중앙값 12~24 개, bottomed(δ > 2 mm) can 20 % / mug 51~86 % (파지력이 커서), off_grid mug g00 30 %(엄지 돔 끝 접촉), cop_mismatch can 1 % / mug 21~55 % |
+| 관찰자 불변 | 별도 프로세스 3회(on/off/on) can 계획 재실행: object_pose·state·wrist_wrench **비트 동일** (0.0000 mm). 같은 프로세스 안 반복은 그 자체로 1.5 mm 비결정 |
+| 비용 | get_state 0.51 → 0.64 ms (+0.13 ms/스텝) |
+| 파지력 | can: 엄지 중앙값 66 N, 나머지 15~22 N. mug: 엄지 51~59 N, 접촉 손가락 8~40 N (실기체 범위 밖 — 기존 결론과 동일) |
+
+`cop_mismatch` 비트: 한 링크에 접촉이 둘이면(squeeze 중 물체+테이블, 컵 손잡이 양면) 합력의 작용선이 두 접촉 사이를 지나 기하 패치
+중심과 CoP 가 10~17 mm 벌어진다 — 단일 압력중심이 없는 물리적 상황이라 플래그로 남기고 분배는 기하를 따른다(합력은 유지).
+mug g00 의 중지는 lift/transport 내내 이 상태였다(손잡이 안쪽 파지). 학습에서는 마스킹을 권장한다.
+
+한계: taxel 인덱스 ↔ 실기체 대응 미캘리브레이션, `k`/`h` 가정값, 손바닥·link1 접촉 미기록, 파지력 스케일 실기체 초과(별도 A/B 필요).
 
 ## Isaac 6.0.1 특이사항 (sibling M0-M2에서 이월, 6.0.1 재검증 완료)
 

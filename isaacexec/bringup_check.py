@@ -11,6 +11,8 @@
   G5 EE prim 포즈 읽기 + 카메라 프레임 캡처(PNG 저장)
   G6 중력/F/T 정역학: 중력 on 이면 정지 시 |wrist F| = 손 질량·g (±5 %), |tcp F| = (손+tcp)·g,
      중력보상으로 |q-home| < 1 mrad, arm_tau ≈ arm_tau_ff. 중력 off 설정이면 |wrist F| < 0.05 N
+  G7 손끝 힘/촉각 관찰자(tactile.enable): 무접촉 홈 자세에서 손가락별 |fingertip_force| < 0.1 N (link2 서브트리 자중이
+     정확히 제거됐는가), 촉각 전부 0·status 0·CoP NaN, 레이아웃 (5,120), 물체 기하 로드
 """
 import json
 import os
@@ -92,6 +94,19 @@ def main():
     else:
         gate('G6_gravity_statics', f_wrist < 0.05, f'gravity off: |wristF|={f_wrist:.4f} N (< 0.05 기대)')
 
+    # G7 손끝 힘/촉각 관찰자 — 같은 무접촉 홈 자세 상태(st)에서
+    if env.tactile_enabled:
+        ff = np.linalg.norm(st['fingertip_force'], axis=-1)
+        fj = np.linalg.norm(st['fingertip_wrench'][:, :3], axis=-1)   # 원값(자중 포함) — 제거 전 크기 참고용
+        ok7 = (ff.max() < 0.1 and float(np.abs(st['tactile_force']).sum()) == 0.0 and int(st['tactile_status'].max()) == 0
+               and np.isnan(st['fingertip_cop']).all() and env.taxel_layout.pos.shape == (5, 120, 3)
+               and np.isfinite(st['fingertip_pose']).all())
+        gate('G7_fingertip_tactile_idle', ok7,
+             f'|F| per finger={np.round(ff, 4)} N (joint raw {np.round(fj, 3)} N, m_sub={np.round(env.finger_sub_mass, 4)} kg) '
+             f'layout={env.taxel_layout.pos.shape} sha1={env.taxel_layout.sha1[:8]}')
+    else:
+        gate('G7_fingertip_tactile_idle', True, 'tactile.enable=false (skip)')
+
     # G4 물체 정착
     obj_root = config['objects']['root']
     code = config['objects']['warmup_code']
@@ -110,6 +125,9 @@ def main():
     near_xy = np.linalg.norm(obj_pose[:2] - np.array([pick_x, pick_y])) < 0.1
     gate('G4_object', info['settled'] and on_table and near_xy,
          f"settled={info['settled']} steps={info['steps']} pose={np.round(obj_pose,4)}")
+    if env.tactile_enabled:
+        g = env.object_geom
+        print(f"  tactile object geometry: {g.meta() if g is not None else None}")
 
     # G5 EE + 카메라
     ee = env.get_ee_pose()

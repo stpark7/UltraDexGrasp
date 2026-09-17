@@ -78,6 +78,25 @@ record:
   # 언어 라벨: objects.labels_by_code 에 없는 코드는 코드명에서 휴리스틱으로 물체 이름을 만든다.
   task_template: 'Pick up the {object} and place it at the target location.'
 
+# 손끝 힘 + 120 taxel 촉각 (isaacexec/tactile_model.py, 2026-09-17). 순수 관찰자 — 물리·수율에 영향 없음.
+# fingertip_force = 손가락 원위지(link2) incoming joint 반력에서 서브트리 자중을 뺀 접촉 합력(법선+마찰, link2 로컬,
+# 손끝→환경 부호). tactile_force = 그 합력을 taxel 침투 기하(Winkler)로 120 점에 분배한 합성 신호 (Σ = fingertip_force).
+# 레이아웃 파일은 driver 가 run 의 assets/tactile/ 로 복사한다. 물체 기하 = 콜라이더 근사에 대응하는 볼록 합집합.
+tactile:
+  enable: true
+  layout: 'asset/tactile/taxels_right.npz'   # (5,12,10) pos/normal/tan1/tan2/area, link2 로컬, [index mid ring pinky thumb] 순 → 코드가 재정렬
+  object_geometry: auto      # auto(convexHull 물체 → simplified 헐 1개, 그 외 → urdf/meshes coacd 조각) | hull | coacd | none
+  skin_k: 2.0e+8             # Pa/m 탄성기초 강성(가정값) — 힘 대비 접촉 패치 크기만 정한다
+  skin_h: 0.002              # m 스킨 두께 — Winkler δ 가 넘으면 status bottomed
+  on_pad_tol: 0.004          # m 최심 taxel 이 표면에서 이보다 멀면 기하를 버리고 CoP 커널로 분배
+                             #   (coacd 조각 vs PhysX cook 헐 오프셋 실측 +1.1~2.9 mm, ycb_mug 2026-09-17 — 상대 갭이 흡수)
+  f_min: 0.3                 # N 이하면 무접촉 (CoP NaN, 촉각 0)
+  off_grid_tol: 0.003        # m 작용선-격자 거리가 넘으면 status off_grid (돔 끝·손가락 옆면 접촉; 격자 위 접촉 p90 1.3 mm)
+  kernel_sigma: 0.003        # m CoP 커널 폭 (taxel 간격 2.2~3.6 mm)
+  kernel_cutoff_sigma: 3.0   # 커널을 3σ 밖에서 0 으로 잘라 희소 유지
+  cop_mismatch_tol: 0.006    # m 기하 패치 중심 vs CoP 거리가 넘으면 status cop_mismatch (한 링크에 접촉 둘 이상)
+  inertial_correction: true  # PhysX 링크 가속도로 관성항 m_sub·a 제거 (끄면 빠른 이동 중 엄지 ≤ 0.25 N 잔차)
+
 objects:
   root: 'asset/object_mesh/BODex/DGN_2k/processed_data'
   # 오브젝트 배치는 codes_* 키로 구분한다. driver --object-set <이름> 으로 선택

@@ -12,7 +12,9 @@ sibling 체크아웃(/home/lee/sangtae/UltraDexGrasp, Isaac 5.1 M0-M2)에서 실
 데이터 기록용 센서(추가 센서 프림 없음 — 전부 PhysX 가 이미 계산하는 값을 읽는다):
 - 링크 pose/속도: SingleRigidPrim(tcp, right_hand_link, 물체)
 - 손목/플랜지 F/T: articulation get_measured_joint_forces (링크 incoming joint 반력)
-- 손끝 접촉력: RigidPrim(track_contact_forces) — 손가락 원위지 link2 + tip
+- 손끝 힘/CoP/촉각: 손가락 원위지(link2) incoming joint 반력(get_measured_joint_forces 행) 에서 서브트리 자중을 뺀
+  접촉 wrench → isaacexec.tactile_model (법선+마찰, 120 taxel 분배). 순수 관찰자.
+- (보조) PhysX net contact force: RigidPrim(track_contact_forces) — link2 + tip, 법선 성분만 → fingertip_physx_normal_force
 - depth: Camera distance_to_image_plane annotator
 
 중력(sim.gravity): 실센서처럼 손 자중이 F/T 에 잡히도록 오른팔 링크 중력을 켜고, 위치 PD 만으로는
@@ -20,6 +22,7 @@ sibling 체크아웃(/home/lee/sangtae/UltraDexGrasp, Isaac 5.1 M0-M2)에서 실
 (실측 처짐 0.012 mm). 실제 RB5 컨트롤러의 중력보상과 같은 구조. 옛 설정 키 disable_robot_gravity 도
 계속 읽으므로 중력 off 로 기록된 run 은 자기 config.yaml 로 그대로 재생된다.
 """
+import glob
 import os
 
 import numpy as np
@@ -42,6 +45,8 @@ from isaacexec.usd_util import (
 )
 from isaacexec.object_util import author_object_prim
 from isaacexec.episode import FINGER_NAMES, lin_vel_at_origin
+from isaacexec.tactile_model import (N_TAXELS, ConvexUnion, FingertipTactileModel, TaxelLayout, action_wrench,
+                                     quat_wxyz_to_mat, subtree_mass_com)
 
 # 손가락별 원위지 링크(접촉력 집계 대상)와 tip 링크(incoming 고정조인트 반력) — USD 링크 이름
 FINGER_DISTAL_LINKS = {
@@ -84,6 +89,9 @@ class PickPlaceEnv:
         self.config = config
         self.sim_config = config['sim']
         self.record_config = config.get('record') or {}
+        self.tactile_cfg = config.get('tactile') or {}
+        self.tactile_enabled = bool(self.tactile_cfg.get('enable', True))
+        self.object_geom = None      # spawn_object 에서 (물체,스케일,근사)당 1회 — 촉각 분배용 볼록 합집합
         self.gravity_cfg = resolve_gravity_cfg(self.sim_config)
         self._ff_views = []          # _post_reset_setup 에서 채움: [(로봇, articulation view)]
         self._ff_right = False       # 오른팔이 중력보상 대상인가 (arm_tau_ff 기록 조건)
@@ -239,11 +247,127 @@ class PickPlaceEnv:
         self.body_coms = np.asarray(coms[0] if isinstance(coms, tuple) else coms, dtype=np.float64)[0]
         self.wrist_com_local = self.body_coms[self.wrist_row]
         self.tcp_com_local = self.body_coms[self.tcp_row]
+        self._set_up_fingertips()
 
         for camera in self.cameras.values():
             camera.initialize()
         for name in self.depth_cameras:
             self.cameras[name].add_distance_to_image_plane_to_frame()
+
+    # ---------- 손끝 힘 / 촉각 (순수 관찰자) ----------
+
+    def _link_transforms(self):
+        """오른팔 전 링크 world pose (L,7) = pos + quat wxyz (PhysX 는 xyzw 로 준다)."""
+        tf = np.asarray(self.robot_right._articulation_view._physics_view.get_link_transforms(),
+                        dtype=np.float64).reshape(-1, 7)
+        return np.concatenate([tf[:, :3], tf[:, 6:7], tf[:, 3:6]], axis=1)
+
+    def _set_up_fingertips(self):
+        """손가락별 원위지(link2) 행, 서브트리(link2 + tip + rotaback_link2) 질량·COM(링크 프레임), taxel 레이아웃/모델.
+
+        link2 의 incoming joint(joint2) 는 localPos1=0/localRot1=identity(USD 실측) 라 PhysX 반력이 곧 링크 원점·링크 프레임
+        wrench 다. tip/rotaback 은 고정조인트 자식이라 링크 프레임 COM 이 상수 — 지금 자세에서 한 번 계산한다.
+        """
+        self.finger_rows, self.finger_sub_rows, self.finger_sub_mass, self.finger_sub_com = [], [], [], []
+        self.gravity_vec = np.array([0.0, 0.0, -9.81]) if self.gravity_cfg['right_arm'] else np.zeros(3)
+        if not self.tactile_enabled:
+            self.taxel_layout = self.tactile = None
+            return
+        tf = self._link_transforms()
+        for f in FINGER_NAMES:
+            l2, tip = FINGER_DISTAL_LINKS[f]
+            stem = l2[:-len('_link2')]
+            back = (stem.replace('_rota', '_rotaback') if stem.endswith('_rota') else stem + 'back') + '_link2'
+            r2 = self._row[l2]
+            sub = [r2] + [self._row[n] for n in (tip, back) if n in self._row]
+            R2 = quat_wxyz_to_mat(tf[r2, 3:])
+            coms_link = [R2.T @ (tf[i, :3] + quat_wxyz_to_mat(tf[i, 3:]) @ self.body_coms[i] - tf[r2, :3]) for i in sub]
+            m, c = subtree_mass_com(self.body_masses[sub], coms_link)
+            self.finger_rows.append(r2)
+            self.finger_sub_rows.append(sub)
+            self.finger_sub_mass.append(m)
+            self.finger_sub_com.append(c)
+        layout_path = self.tactile_cfg.get('layout', 'asset/tactile/taxels_right.npz')
+        self.taxel_layout = TaxelLayout.load(layout_path, FINGER_NAMES)
+        expect = [FINGER_DISTAL_LINKS[f][0] for f in FINGER_NAMES]
+        if self.taxel_layout.link_names != expect:
+            raise RuntimeError(f'taxel layout link names {self.taxel_layout.link_names} != {expect}')
+        self.tactile = FingertipTactileModel(self.taxel_layout, self.tactile_cfg)
+
+    def _build_object_geometry(self, mesh_path, scale, approximation):
+        """촉각 분배용 물체 기하(볼록 합집합, 물체 프레임·스케일 베이크). 콜라이더 근사에 맞춘다:
+        convexHull → simplified.obj 의 헐 1개, 그 외 → urdf/meshes 의 coacd 조각(있으면). tactile.object_geometry 로 강제 가능."""
+        if not self.tactile_enabled:
+            return None
+        import trimesh
+        mode = str(self.tactile_cfg.get('object_geometry', 'auto'))
+        if mode == 'none':
+            return None
+        obj_dir = os.path.dirname(os.path.dirname(mesh_path))
+        pieces = sorted(glob.glob(os.path.join(obj_dir, 'urdf', 'meshes', '*.obj')))
+        use_pieces = pieces and (mode == 'coacd' or (mode == 'auto' and approximation != 'convexHull'))
+        if use_pieces:
+            sets = [np.asarray(trimesh.load(p, force='mesh').vertices, dtype=np.float64) * scale for p in pieces]
+            return ConvexUnion.from_vertex_sets(sets, source='coacd_pieces')
+        mesh = trimesh.load(mesh_path, force='mesh')
+        return ConvexUnion.from_vertex_sets([np.asarray(mesh.vertices, dtype=np.float64) * scale], source='convex_hull')
+
+    def _fingertip_state(self, jf, tf, object_pose):
+        """손가락별 link2 incoming joint 반력 → 손끝 힘/CoP/촉각 (isaacexec.tactile_model). 읽기만 하므로 물리에 영향 없음."""
+        n = len(FINGER_NAMES)
+        out = {'fingertip_wrench': np.zeros((n, 6)), 'fingertip_force': np.zeros((n, 3)),
+               'fingertip_cop': np.full((n, 3), np.nan), 'fingertip_pose': np.zeros((n, 7)),
+               'tactile_force': np.zeros((n, N_TAXELS, 3), dtype=np.float32),
+               'tactile_status': np.zeros(n, dtype=np.uint8), 'tactile_diag': np.full((n, 3), np.nan)}
+        geom = self.object_geom if self.object is not None else None
+        R_obj = quat_wxyz_to_mat(object_pose[3:]) if geom is not None else None
+        p_obj = np.asarray(object_pose[:3], dtype=np.float64) if geom is not None else None
+        acc = None
+        if self.tactile.inertial:
+            # PhysX 링크 가속도 (선가속도는 속도와 같이 COM 기준) — 서브트리 Σ m a ≈ m_sub a_com(link2) (tip/back 질량 무시)
+            acc = np.asarray(self.robot_right._articulation_view._physics_view.get_link_accelerations(),
+                             dtype=np.float64).reshape(-1, 6)
+        for i, r2 in enumerate(self.finger_rows):
+            R2 = quat_wxyz_to_mat(tf[r2, 3:])
+            F, M = action_wrench(jf[r2], R2, self.finger_sub_mass[i], self.finger_sub_com[i], self.gravity_vec,
+                                 a_com_world=None if acc is None else acc[r2, :3])
+            res = self.tactile.compute(i, F, M, R2, tf[r2, :3], geom=geom, R_obj=R_obj, p_obj=p_obj,
+                                       table_z=self.table_height)
+            out['fingertip_wrench'][i] = jf[r2]
+            out['fingertip_force'][i] = res['force']
+            out['fingertip_cop'][i] = res['cop']
+            out['fingertip_pose'][i] = tf[r2]
+            out['tactile_force'][i] = res['tactile']
+            out['tactile_status'][i] = res['status']
+            out['tactile_diag'][i] = (res['gap_min'], res['line_dist'], res['delta'])
+        return out
+
+    def _tactile_cfg_block(self):
+        if not self.tactile_enabled:
+            return {'enable': False}
+        fingers = []
+        for i, f in enumerate(FINGER_NAMES):
+            fingers.append({'name': f, 'link': FINGER_DISTAL_LINKS[f][0], 'row': int(self.finger_rows[i]),
+                            'subtree_links': [self.right_body_names[r] for r in self.finger_sub_rows[i]],
+                            'subtree_mass_kg': float(self.finger_sub_mass[i]),
+                            'subtree_com_link': [float(v) for v in self.finger_sub_com[i]]})
+        return {
+            'enable': True,
+            'fingertip_force': {
+                'source': 'link2 incoming joint 반력(get_measured_joint_forces 행) + 서브트리 자중 제거: F = F_j + m_sub g_local',
+                'sign': 'finger_on_environment (손끝이 환경에 가하는 힘; 센서가 받는 힘 = −F)',
+                'frame': 'link2 로컬 (fingertip_pose 로 월드 변환)',
+                'reference_point': 'link2 원점 (= joint2 자식 앵커, localPos1=0/localRot1=identity USD 실측)',
+                'includes': '법선 + 마찰 (PhysX 접촉 리포트와 달리 SDF 패드 마찰 포함)',
+                'inertial_term': ('m_sub·a_com 제거 (PhysX get_link_accelerations, COM 선가속도)' if self.tactile.inertial
+                                  else 'ignored — 상한 m_sub·|a| (0.018/0.037 kg)'),
+                'gravity_vec': [float(v) for v in self.gravity_vec]},
+            'fingers': fingers,
+            'layout': self.taxel_layout.meta(),
+            'model': self.tactile.meta(),
+            'object_geometry_mode': str(self.tactile_cfg.get('object_geometry', 'auto')),
+            'table_z': float(self.table_height),
+        }
 
     # ---------- 액션/스텝 ----------
 
@@ -352,7 +476,9 @@ class PickPlaceEnv:
         if self.contact_view is not None:
             # dt 를 안 넘기면 물리 스텝당 '임펄스(N·s)' 가 돌아온다 (Isaac API 기본 dt=1.0) → 물리 dt 로 나눠 N 으로
             f = np.asarray(self.contact_view.get_net_contact_forces(dt=self.timestep), dtype=np.float64)  # (10,3) world, N
-            st['fingertip_contact_force'] = f.reshape(len(FINGER_NAMES), -1, 3).sum(axis=1)
+            st['fingertip_contact_force'] = f.reshape(len(FINGER_NAMES), -1, 3).sum(axis=1)   # → fingertip_physx_normal_force
+        if self.tactile_enabled:
+            st.update(self._fingertip_state(jf, self._link_transforms(), object_pose))
         for name, cam in self.cameras.items():
             p, q = cam.get_world_pose(camera_axes='world')
             st[f'camera_pose_{name}'] = np.concatenate([np.asarray(p), np.asarray(q)]).astype(np.float64)
@@ -462,6 +588,7 @@ class PickPlaceEnv:
             'cameras': cams,
             'scene': {'scene_usd': self.sim_config['scene_usd'], 'table_height': self.table_height},
             'fingers': {'names': FINGER_NAMES, 'distal_links': FINGER_DISTAL_LINKS},
+            'tactile': self._tactile_cfg_block(),
         }
 
     # ---------- 물체 ----------
@@ -493,6 +620,7 @@ class PickPlaceEnv:
             self._apply_gravity_ff()  # world.stop() 이 actuation force 를 지웠으므로 재인가
             self.world.step(render=False)
             self._authored_object_key = key
+            self.object_geom = self._build_object_geometry(mesh_path, scale, approximation)
             # COM 은 콜라이더 근사(convexHull/Decomposition/sdf)와 질량 가정에 따라 달라지므로 저작 후 실측한다
             coms = self.object._rigid_prim_view.get_coms()
             self.object_com_local = np.asarray(coms[0] if isinstance(coms, tuple) else coms,
@@ -503,7 +631,8 @@ class PickPlaceEnv:
                                 'volume_scaled': float(mesh.volume) if mesh.is_watertight else None,
                                 'linear_damping': 0.1, 'angular_damping': 0.1,
                                 'contact_offset': 0.02, 'rest_offset': 0.0,
-                                'com_mesh_origin': [float(v) for v in self.object_com_local]}
+                                'com_mesh_origin': [float(v) for v in self.object_com_local],
+                                'tactile_geometry': self.object_geom.meta() if self.object_geom is not None else None}
 
         self.object.set_world_pose(position=np.asarray(position, dtype=np.float64),
                                    orientation=np.asarray(orientation_wxyz, dtype=np.float64))
