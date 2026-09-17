@@ -247,6 +247,13 @@ mug g00 의 중지는 lift/transport 내내 이 상태였다(손잡이 안쪽 �
 
 한계: taxel 인덱스 ↔ 실기체 대응 미캘리브레이션, `k`/`h` 가정값, 손바닥·link1 접촉 미기록, 파지력 스케일 실기체 초과(별도 A/B 필요).
 
+스모크(`smoke_tactile_mug`, ycb_mug 1씬 2파지, 2026-09-17): 2/2 성공, `--check-only` PASS(Σ 항등·접촉/0 일관성), `check_ft_physics`
+PASS 13/13, transport 중 엄지 55 N·나머지 19~23 N, PhysX 법선 대비 cos 0.92~0.94. **convexDecomposition 물체(ycb_mug)의 Isaac 재생은
+기록과 비트 일치하지 않는다** — 2026-09-15 에 이미 2.3~3.4 mm 로 확인된 기존 현상이고, 이날 g00 은 첫 접촉(프레임 63) 이후 갈라져
+컵이 손안에서 97° 돌아 최대 65 mm 차이(판정은 둘 다 성공). 원인이 새 관찰자가 아님은 (1) 별도 프로세스 재생 2회가 서로 0.000 mm 로
+동일하고 (2) can 은 tactile on/off/on 3회가 비트 동일한 것으로 확인. 남는 차이는 기록 프로세스(저작 1회 후 pose-only 재배치)와
+재생 프로세스(새로 저작) 사이 PhysX 내부 상태(다중 헐 접촉 처리 순서)로 보이며, convexHull 물체에는 나타나지 않는다.
+
 ## Isaac 6.0.1 특이사항 (sibling M0-M2에서 이월, 6.0.1 재검증 완료)
 
 - `isaacexec/sim_app.py`: libstdc++ 프리로드 + `-h/--help` argv 실드 + EULA. kit이

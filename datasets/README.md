@@ -262,7 +262,7 @@ taxel 은 자기 프레임에서 접선 성분이 커 보일 수 있다. `k`, `h
 | contact | 1 | \|F\| ≥ `f_min`. 아래 비트는 이 비트가 있을 때만 의미 |
 | geometry | 2 | 침투 기하(Winkler) 분배 |
 | cop_kernel | 4 | CoP 가우시안 분배 (기하 없음/불신) |
-| bottomed | 8 | Winkler δ > `skin_h` |
+| bottomed | 8 | Winkler δ > `skin_h` — 현재 파지력(엄지 50~60 N)에서는 접촉 프레임의 대부분에 선다(2026-09-17 ycb_mug 61~93 %). 가중치는 그대로 유효하고 "침하 모델의 명목 범위를 넘었다" 는 뜻일 뿐이다 |
 | off_grid | 16 | 작용선–격자 거리 > `off_grid_tol` |
 | cop_mismatch | 32 | geometry 분배인데 패치 가중 중심과 CoP 거리 > `cop_mismatch_tol` — 한 링크에 접촉이 둘 이상(§5.3). 합력은 맞지만 촉각 크기에 패드 밖 접촉분이 섞인다 |
 
