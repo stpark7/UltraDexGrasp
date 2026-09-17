@@ -346,6 +346,26 @@ bowl/mug는 에피소드 2개로 목표 10개를 채웠고, plate(높이 2.8 cm�
 것: 플래너 lift 폴백(위 스테이지 절 참고; bowl은 19/20 시도가 폴백으로 계획됨), 복구 reset에
 콜라이더 근사 전달(없으면 convexHull로 재저작돼 bowl이 정착 실패 → `reset_drift`).
 
+## 결과 — ycb_mug + 손끝 힘/촉각 (2026-09-17, run `ycb_mug_tactile_20260917`, seed 11)
+
+`/usr/bin/python3 driver.py --config outputs/run_configs/ycb_mug_tactile_20260917.yaml --objects ycb_mug --run-name ycb_mug_tactile_20260917 --seed 11`
+(기본 설정 + `episodes_per_object 8`, `successes_per_object 30`; 데이터셋 `datasets/raw/ycb_mug_tactile_20260917`, 작업 폴더 `outputs/pickplace/ycb_mug_tactile_20260917`).
+
+| 항목 | 값 |
+|---|---|
+| 씬 / 파지 시도 / 성공 데모 | 6 / 41 / **35** (85 %; 실패 6 = 전부 exec_failed, 씬 단위 6/6 성공) |
+| 프레임 | 7,983 (데모 중앙값 228 = 계획 207 + 홀드 20 + 종단 1), 6.7 분 @ 20 Hz |
+| 용량 | 241 MB (head rgb mp4 + depth npz; episode.npz 중앙값 0.28 MB — 촉각 (T,5,120,3) 포함) |
+| `--check-only` | PASS 35/35 (Σ 촉각 항등, 접촉/0/NaN 일관성, 프레임 규약, 속도 기준점 0.05 mm, 손목 정착 10.934 N) |
+| transport 중 손끝 \|F\| | 엄지 중앙값 50 N (데모별 12~137 N), 나머지 접촉 손가락 중앙값 20 N; 접촉 손가락 수 2~5 (중앙값 3~4) |
+| 촉각 status (접촉 프레임, 데모 중앙값) | geometry 100 %, cop_kernel 0 %, bottomed 65 %, off_grid 8 %, cop_mismatch 17 % |
+| approach 최대 \|F\| | 0.000 N (35 데모 전부 — 관성 보정 후 무접촉 잔차 없음) |
+| 그림 | `tools/plot_fingertip_tactile.py` → 작업 폴더 `meta/ycb_mug/epNN/gKK/fingertip_tactile.png` 35장 |
+
+수율 비교: accessory_20260829 의 mug 12/20(60 %) → 이번 35/41(85 %). 촉각 관찰자는 물리를 바꾸지 않으므로 차이는 씬 샘플(seed 11 의
+다른 자세/위치)과 파지 후보 차이다. 실행 속도는 mug(convexDecomposition 64 헐 + SDF 패드) 가 스텝당 300~400 ms 로 can(80 ms)보다
+느리다 — 촉각 계산은 0.14 ms 라 무관.
+
 ## 1차 batch1 실행에서 잡은 실패 패턴
 
 1차 실행(성공 2/10)에서 잡은 실패 패턴: ① grasp/lower/retreat 목표에서 잠긴 손가락이
