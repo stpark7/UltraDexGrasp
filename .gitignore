@@ -1,4 +1,5 @@
 __pycache__/
+.pytest_cache/
 *.egg-info/
 output/
 checkpoint/
@@ -8,8 +9,11 @@ build/
 data/
 dist/
 third_party/
-docs/
-asset/
+/docs/*
+!/docs/public/
+/asset/*
+!/asset/manifest.json
+/.aws/
 
 *.so
 *.mp4
@@ -17,3 +21,9 @@ outputs/
 outputs_bringup.log
 .worktrees/
 datasets/raw/
+
+.venv/
+.ruff_cache/
+.env
+.env.*
+*.py[cod]

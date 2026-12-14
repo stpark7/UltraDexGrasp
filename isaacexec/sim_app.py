@@ -20,7 +20,6 @@ def launch_app(headless=True):
     libstdcpp = os.path.join(sys.prefix, 'lib', 'libstdc++.so.6')
     if os.path.exists(libstdcpp):
         ctypes.CDLL(libstdcpp, mode=ctypes.RTLD_GLOBAL)
-    os.environ.setdefault('OMNI_KIT_ACCEPT_EULA', 'YES')
     from isaacsim import SimulationApp
     # kit은 sys.argv의 -h/--help를 가로채 자체 usage를 찍고 종료시킨다
     # → 앱 생성 동안만 가려서 click 등 실제 CLI 파서에 도달하게 한다

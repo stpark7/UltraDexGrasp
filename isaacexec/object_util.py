@@ -1,7 +1,6 @@
 """물체 USD 저작. 반드시 launch_app() 이후에만 import할 것(pxr 의존).
 
-SAPIEN add_convex_collision_from_file 파리티: 기본은 단일 convexHull 근사.
-(coacd.urdf 다중 convex 임포트는 접촉 거동이 달라 1차 제외 — M4+ 재검토)
+기본 충돌 근사는 단일 convexHull이다.
 오목한 물체(그릇·컵 등)는 convexHull 이 속을 채워 림 파지가 불가능하므로 approximation 으로
 PhysX convexDecomposition(V-HACD) 또는 sdf 를 고를 수 있다 (config sim.object_collision_approximation /
 objects.collision_by_code → driver → worker reset cmd).

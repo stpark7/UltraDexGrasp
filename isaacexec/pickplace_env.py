@@ -4,7 +4,7 @@
 cuRobo/BODex는 이 프로세스에 존재하지 않는다(플래너 프로세스 담당) — EE 포즈는
 PhysX 물리 뷰(SingleRigidPrim)에서 직접 읽는다.
 
-sibling 체크아웃(/home/lee/sangtae/UltraDexGrasp, Isaac 5.1 M0-M2)에서 실측 검증된
+Isaac 5.1 초기 포트에서 실측 검증된
 패턴을 이월: libstdc++ 프리로드, Newton 스키마 제거, 로봇 링크 disableGravity,
 (물체,스케일)당 1회 저작 + pose-only 리셋, 저작 직후 1스텝 커밋, warm_up 정착 루프,
 카메라 빈 프레임 가드, deg(USD)/rad(런타임) 단일 소스(robot_const).
@@ -45,6 +45,7 @@ from isaacexec.usd_util import (
 )
 from isaacexec.object_util import author_object_prim
 from isaacexec.episode import FINGER_NAMES, lin_vel_at_origin
+from isaacexec.timing import resolve_timing
 from isaacexec.tactile_model import (N_TAXELS, ConvexUnion, FingertipTactileModel, TaxelLayout, action_wrench,
                                      quat_wxyz_to_mat, subtree_mass_com)
 
@@ -81,10 +82,8 @@ def resolve_gravity_cfg(sim_config):
 
 
 class PickPlaceEnv:
-    def __init__(self, config, control_hz=20, timestep=1 / 240):
-        self.control_hz = control_hz
-        self.timestep = timestep
-        self.frame_skip = int(1 / self.timestep / self.control_hz)
+    def __init__(self, config, control_hz=None, timestep=1 / 240):
+        self.control_hz, self.timestep, self.frame_skip = resolve_timing(config, control_hz, timestep)
 
         self.config = config
         self.sim_config = config['sim']
@@ -103,15 +102,24 @@ class PickPlaceEnv:
 
         self.world = World(physics_dt=self.timestep, rendering_dt=self.timestep,
                            stage_units_in_meters=1.0, backend='numpy')
-        scene_usd = os.path.join(config['asset_path'], self.sim_config['scene_usd'])
+        asset_path = config.get('asset_path', 'asset')
+        scene_usd = os.path.join(asset_path, self.sim_config['scene_usd'])
         add_reference_to_stage(usd_path=scene_usd, prim_path='/World')
         stage = get_current_stage()
+        tray = self.sim_config.get('tray')
+        if tray:
+            from pxr import Gf, UsdGeom
+
+            path = os.path.join(asset_path, tray['usd'])
+            prim = add_reference_to_stage(usd_path=path, prim_path='/World/ostbit_tray')
+            UsdGeom.Xformable(prim).AddTranslateOp().Set(Gf.Vec3d(*tray['center_xy'], self.table_height))
         remove_newton_schema(stage)
         self._configure_physics_scene(stage)
 
         self._set_up_robot(stage)
         self.object = None
         self.object_info = None
+        self.object_vertices = None
         self.object_com_local = np.zeros(3)  # 메쉬 원점 기준 COM (spawn_object 에서 PhysX 실측값으로 교체)
         self._authored_object_key = None
         self._set_up_sensors()
@@ -171,6 +179,16 @@ class PickPlaceEnv:
             self.world.scene.add(self.contact_view)
 
     def _set_up_cameras(self):
+        look_at = self.record_config.get('head_look_at')
+        if look_at is not None:
+            from pxr import Gf, UsdGeom
+
+            stage = get_current_stage()
+            head = UsdGeom.Camera.Get(stage, self.sim_config['head_camera_prim'])
+            transform = UsdGeom.XformCache().GetLocalToWorldTransform(head.GetPrim())
+            view = Gf.Matrix4d().SetLookAt(transform.ExtractTranslation(), Gf.Vec3d(*look_at), Gf.Vec3d(0, 0, 1))
+            head.GetPrim().GetAttribute('xformOp:orient').Set(view.GetInverse().ExtractRotationQuat())
+            head.GetFocalLengthAttr().Set(self.record_config['head_focal_length'])
         cams = self.record_config.get('cameras') or DEFAULT_CAMERAS
         res = tuple(self.record_config.get('resolution', [640, 480]))
         self.cameras, self.rgb_cameras, self.depth_cameras = {}, [], []
@@ -586,7 +604,8 @@ class PickPlaceEnv:
                              gravity_compensation=self.gravity_cfg['compensation'],
                              role='홈 자세 유지(계획/제어 없음)'),
             'cameras': cams,
-            'scene': {'scene_usd': self.sim_config['scene_usd'], 'table_height': self.table_height},
+            'scene': {'scene_usd': self.sim_config['scene_usd'], 'table_height': self.table_height,
+                      **({'tray': self.sim_config['tray']} if self.sim_config.get('tray') else {})},
             'fingers': {'names': FINGER_NAMES, 'distal_links': FINGER_DISTAL_LINKS},
             'tactile': self._tactile_cfg_block(),
         }
@@ -595,10 +614,10 @@ class PickPlaceEnv:
 
     def spawn_object(self, mesh_path, scale, position, orientation_wxyz,
                      mass=None, friction=(0.9, 0.8), approximation='convexHull'):
-        """(물체,스케일,콜라이더 근사)당 1회 저작 + pose-only 리셋. position/orientation은 호출자가 확정.
+        """형상·질량 설정당 1회 저작 + pose-only 리셋. position/orientation은 호출자가 확정.
         approximation: convexHull(기본) | convexDecomposition | sdf — object_util.author_object_prim 참조."""
         import trimesh
-        key = (mesh_path, float(scale), approximation)
+        key = (mesh_path, float(scale), approximation, mass)
         if self._authored_object_key != key:
             mesh = trimesh.load(mesh_path, force='mesh')
             mesh.apply_scale(scale)
@@ -621,6 +640,7 @@ class PickPlaceEnv:
             self.world.step(render=False)
             self._authored_object_key = key
             self.object_geom = self._build_object_geometry(mesh_path, scale, approximation)
+            self.object_vertices = mesh.vertices if self.sim_config.get('tray') else None
             # COM 은 콜라이더 근사(convexHull/Decomposition/sdf)와 질량 가정에 따라 달라지므로 저작 후 실측한다
             coms = self.object._rigid_prim_view.get_coms()
             self.object_com_local = np.asarray(coms[0] if isinstance(coms, tuple) else coms,
@@ -650,11 +670,15 @@ class PickPlaceEnv:
         self.robot_left.set_joint_velocities(np.zeros(18))
         self.robot_right.set_joint_positions(self._to_physx(self.init_qpos[1], self.RIGHT_CANONICAL_FROM_PHYSX))
         self.robot_right.set_joint_velocities(np.zeros(18))
-        info = self.warm_up() if settle_object else self.warm_up(max_steps=20)
+        info = self.warm_up() if settle_object else self.warm_up(max_steps=round(self.control_hz))
         self.object_init_pose = self.get_object_pose()
         return info
 
-    def warm_up(self, min_steps=20, max_steps=160, lin_vel_thresh=0.005, ang_vel_thresh=0.05, stable_steps=10):
+    def warm_up(self, min_steps=None, max_steps=None, lin_vel_thresh=0.005, ang_vel_thresh=0.05, stable_steps=None):
+        # Preserve the historical 1 s minimum, 8 s limit and 0.5 s stable window.
+        min_steps = round(self.control_hz) if min_steps is None else min_steps
+        max_steps = round(8 * self.control_hz) if max_steps is None else max_steps
+        stable_steps = round(0.5 * self.control_hz) if stable_steps is None else stable_steps
         # ang 0.05 rad/s: 원통형 물체(jar/can)의 미세 롤 지터는 정착으로 간주 (실측: 100스텝 타임아웃)
         has_object = self.object is not None
         num_steps = max_steps if has_object else min_steps

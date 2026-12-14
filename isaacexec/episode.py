@@ -19,16 +19,17 @@ frame_convention 키가 없다 — 그 데이터로 학습하려면 한 프레�
 2026-09-16 이전 데이터는 COM 기준이고 vel_reference 키가 없다 — COM 위치도 기록돼 있지 않아 되돌릴 수 없다.
 각속도는 기준점과 무관해 두 규약이 같다.
 
-저장 형식 (에피소드 디렉터리 하나 = 데모 하나, datasets/README.md 참조):
-    episode.npz                  저차원 시계열 전부 (SPEC)
-    videos/<cam>.mp4             RGB (H.264, control_hz fps)
-    videos/<cam>_depth.npz       depth uint16 mm (DEPTH_SPEC)
+저장 형식 (에피소드 디렉터리 하나 = 데모 하나):
+    episode.npz                  관측, 명령, depth (SPEC)
+    meta.json                    장면, 판정, 단계 구간 (수집기가 기록)
+    <cam>.mp4                    RGB (H.264, control_hz fps)
 """
 import os
 import subprocess
 
 import numpy as np
 
+from isaacexec.subtasks import SUBTASK_SPEC, build_subtasks
 from isaacexec.tactile_model import TACTILE_SIGN  # numpy 만 (Isaac 무관)
 
 STAGE_NAMES = ['approach', 'close', 'squeeze', 'lift', 'transport', 'lower', 'release', 'retreat', 'settle']
@@ -81,8 +82,12 @@ SPEC = {
     'arm_joint_names':  ['(6,)', '-', '-', 'RB5 팔 관절 이름(canonical 순서)'],
     'hand_joint_names': ['(12,)', '-', '-', 'XHand 관절 이름(XHAND default 순서)'],
     'state_names':      ['(18,)', '-', '-', 'action/state/left_* 의 열 이름 = arm_joint_names + hand_joint_names'],
-    'camera_names':     ['(C,)', '-', '-', '기록된 카메라 이름 (videos/<cam>.mp4, videos/<cam>_depth.npz, camera_*_<cam>)'],
+    'camera_names':     ['(C,)', '-', '-', '기록된 카메라 이름 (<cam>.mp4, camera_*_<cam>)'],
     'link_names':       ['(L,)', '-', '-', '(선택) link_wrench 행 순서 (PhysX body 순서)'],
+    'camera_depth_<cam>': ['(T,H,W)', 'mm (uint16)', 'camera', '(depth) distance_to_image_plane. 0 = 무효/클리핑 밖'],
+    'depth_scale':      ['()', 'm/unit', '-', '(depth) 0.001'],
+    'depth_max_m':      ['()', 'm', '-', '(depth) 이 거리 이상은 0 으로 기록'],
+    'camera_rgb_<cam>': ['(T,H,W,3)', 'uint8', 'camera', '(선택, record.rgb_npz) RGB 원본'],
     'camera_intrinsics_<cam>': ['(3,3)', 'px', '-', '핀홀 K'],
     'camera_resolution_<cam>': ['(2,)', 'px', '-', '(width, height)'],
     'control_hz':       ['()', 'Hz', '-', '제어(기록) 주기'],
@@ -95,17 +100,19 @@ SPEC = {
 }
 # 설정에 따라 없을 수 있는 키 (record.link_wrenches / record.fingertip_contact_forces / sim.gravity.compensation / tactile.enable)
 # frame_convention 은 2026-09-16 부터, fingertip_*·tactile_* 는 2026-09-17 부터 기록 — 구 데이터엔 없으므로 필수에서 뺀다
-OPTIONAL_KEYS = ('link_wrench', 'link_names', 'fingertip_force', 'arm_tau_ff', 'hand_tau_ff', 'frame_convention',
+OPTIONAL_KEYS = ('camera_depth_<cam>', 'camera_rgb_<cam>', 'depth_scale', 'depth_max_m',
+                 'link_wrench', 'link_names', 'fingertip_force', 'arm_tau_ff', 'hand_tau_ff', 'frame_convention',
                  'vel_reference', 'fingertip_cop', 'fingertip_wrench', 'fingertip_pose', 'tactile_force',
                  'tactile_status', 'tactile_diag', 'fingertip_physx_normal_force', 'fingertip_force_source', 'tactile_sign')
 # 무접촉 프레임에서 NaN 이 정상인 키 (replay_episode --check-only 의 finite 검사 예외)
 NAN_OK_KEYS = ('fingertip_cop', 'tactile_diag')
 
-DEPTH_SPEC = {  # videos/<cam>_depth.npz
-    'depth':       ['(T,H,W)', 'mm (uint16)', 'camera', 'distance_to_image_plane. 0 = 무효/클리핑 밖'],
-    'depth_scale': ['()', 'm/unit', '-', '0.001'],
-    'depth_max_m': ['()', 'm', '-', '이 거리 이상은 0 으로 기록'],
-}
+
+def recording_schema(tactile_enabled):
+    return {'episode.npz': SPEC, 'meta.json': {'subtasks': SUBTASK_SPEC},
+            'frame_convention': FRAME_CONVENTION, 'vel_reference': VEL_REFERENCE,
+            'fingertip_force_source': FINGERTIP_FORCE_SOURCE if tactile_enabled else None,
+            'tactile_sign': TACTILE_SIGN if tactile_enabled else None}
 
 
 def lin_vel_at_origin(v_com, ang_vel, quat_wxyz, com_local):
@@ -134,11 +141,12 @@ def save_video(images, path, fps=20):
     for im in images:
         p.stdin.write(im.tobytes())
     p.stdin.close()
-    p.wait()
+    if p.wait():
+        raise subprocess.CalledProcessError(p.returncode, cmd)
 
 
 class EpisodeRecorder:
-    """한 에피소드의 프레임별 상태를 버퍼에 모았다가 episode.npz / videos/ 로 저장."""
+    """한 에피소드의 프레임별 상태를 버퍼에 모았다가 episode.npz / <cam>.mp4 로 저장."""
 
     def __init__(self, env, record_cfg=None):
         self.env = env
@@ -237,32 +245,27 @@ class EpisodeRecorder:
         out['vel_reference'] = np.array(VEL_REFERENCE)
         return out
 
-    def save(self, out_dir, fps=20):
-        """out_dir/episode.npz + out_dir/videos/{<cam>.mp4, <cam>_depth.npz[, <cam>_rgb.npz]} 저장.
-        반환: {상대 파일명: 종류} dict (meta.json 'files')."""
-        files = {}
-        if len(self) == 0:
-            return files
+    def save(self, out_dir, fps=20, *, place_xy=None):
+        """Save sensor data and return the corresponding fields for meta.json."""
+        arrays = self.arrays()
+        files = {'episode.npz': 'episode'}
+        metadata = {'files': files}
+        if place_xy is not None:
+            metadata['subtasks'] = build_subtasks(arrays['stage_id'], place_xy, FRAME_CONVENTION)
         os.makedirs(out_dir, exist_ok=True)
-        np.savez_compressed(os.path.join(out_dir, 'episode.npz'), **self.arrays())
-        files['episode.npz'] = 'episode'
-        vdir = os.path.join(out_dir, 'videos')
-        os.makedirs(vdir, exist_ok=True)
         for cam, frames in self.rgb.items():
-            if not frames:
-                continue
-            save_video(frames, os.path.join(vdir, f'{cam}.mp4'), fps=fps)
-            files[f'videos/{cam}.mp4'] = f'rgb:{cam}'
+            name = f'{cam}.mp4'
+            save_video(frames, os.path.join(out_dir, name), fps=fps)
+            files[name] = f'rgb:{cam}'
             if self.cfg.get('rgb_npz', False):
-                np.savez_compressed(os.path.join(vdir, f'{cam}_rgb.npz'), rgb=np.stack(frames))
-                files[f'videos/{cam}_rgb.npz'] = f'rgb_lossless:{cam}'
-        for cam, frames in self.depth.items():
-            if not frames:
-                continue
-            np.savez_compressed(os.path.join(vdir, f'{cam}_depth.npz'), depth=np.stack(frames),
-                                depth_scale=np.float64(0.001), depth_max_m=np.float64(self.depth_max_m))
-            files[f'videos/{cam}_depth.npz'] = f'depth:{cam}'
-        return files
+                arrays[f'camera_rgb_{cam}'] = np.stack(frames)
+        if self.depth:
+            arrays['depth_scale'] = np.float64(0.001)
+            arrays['depth_max_m'] = np.float64(self.depth_max_m)
+            for cam, frames in self.depth.items():
+                arrays[f'camera_depth_{cam}'] = np.stack(frames)
+        np.savez_compressed(os.path.join(out_dir, 'episode.npz'), **arrays)
+        return metadata
 
 
 def execute_plan(env, left_q, arm_q, hand_q, stage_ids, record_cfg=None, hold_steps=20,
@@ -274,19 +277,20 @@ def execute_plan(env, left_q, arm_q, hand_q, stage_ids, record_cfg=None, hold_st
     다음 루프 머리에서 읽는 프레임은 이미 렌더된 '명령 직전' 화면이다 — 렌더 횟수는 늘지 않는다.
     리셋 직후 첫 프레임은 worker.do_reset / replay 가 reset 뒤 10회 렌더해 둔 것을 읽는다.
 
-    info: moved_early, max_z_rise, obj0(초기 pose), final(최종 pose), steps_executed(계획 스텝 수).
+    info: moved_early, max_z_rise, obj0(초기 pose), final(최종 pose), final_vel, steps_executed(계획 스텝 수).
     max_z_rise/final 은 기록된 프레임에서 뽑으므로 episode.npz 와 정확히 일치한다(replay 검증이 대조).
     stage_id <= early_stop_stage 구간에서 물체가 움직이면(check_object_moved) 즉시 중단(홀드 없음).
     """
     T = len(arm_q)
     rec = EpisodeRecorder(env, record_cfg)
+    render = bool(rec.rgb or rec.depth)
     obj0 = env.get_object_pose()
     moved_early = False
     steps = 0
     last = T - 1  # 마지막으로 실행한 계획 스텝 (조기 중단 시 그 지점)
     for t in range(T):
         rec.capture(left_q, arm_q[t], hand_q[t], int(stage_ids[t]))
-        env.step(np.concatenate([left_q, arm_q[t], hand_q[t]]), render=True)
+        env.step(np.concatenate([left_q, arm_q[t], hand_q[t]]), render=render)
         steps, last = t + 1, t
         if check_moved and stage_ids[t] <= early_stop_stage and env.check_object_moved():
             moved_early = True
@@ -295,29 +299,49 @@ def execute_plan(env, left_q, arm_q, hand_q, stage_ids, record_cfg=None, hold_st
         # 마지막 액션 유지 — 릴리즈된 물체 정착
         for _ in range(hold_steps):
             rec.capture(left_q, arm_q[last], hand_q[last], STAGE_SETTLE)
-            env.step(np.concatenate([left_q, arm_q[last], hand_q[last]]), render=True)
+            env.step(np.concatenate([left_q, arm_q[last], hand_q[last]]), render=render)
     # 종단 관측 — 마지막 명령의 결과. action 은 직전 명령의 반복이라 이 행은 학습 페어로 쓰지 않는다
     rec.capture(left_q, arm_q[last], hand_q[last], STAGE_SETTLE)
     z = np.stack(rec.buf['object_pose'])[:, 2].astype(np.float64)
     max_z_rise = float((z - z[0]).max())
     final = np.asarray(rec.last('object_pose'), dtype=np.float64)
+    final_vel = np.concatenate((rec.last('object_lin_vel'), rec.last('object_ang_vel')))
     return rec, {'moved_early': moved_early, 'max_z_rise': max_z_rise, 'obj0': obj0,
-                 'final': final, 'steps_executed': steps}
+                 'final': final, 'final_vel': final_vel, 'steps_executed': steps}
 
 
-def judge(info, place_xy, ppcfg):
+def judge(info, place_xy, ppcfg, *, tray=None, table_height=None, object_vertices=None):
     """성공 = lifted ∧ placed ∧ ¬moved_early ∧ z_rise_ok.
     z_rise_ok: 물체가 max_z_rise_success(기본 0.5 m) 보다 높이 튀면 물리 폭발(접촉 불안정)로 보고 실패 처리 —
     계획 lift 높이는 0.15 m 라 정상 데모는 0.25 m 를 넘지 않는다."""
     final, obj0 = info['final'], info['obj0']
     place_xy = np.asarray(place_xy, dtype=float)
     lifted = bool(info['max_z_rise'] > ppcfg['lift_success_thresh'])
-    placed = bool(np.linalg.norm(final[:2] - place_xy) < ppcfg['place_tol_xy'] and abs(final[2] - obj0[2]) < 0.06)
+    xy_error = float(np.linalg.norm(final[:2] - place_xy))
+    tray_placement = None
+    if tray:
+        from isaacexec.ostbit import FLOOR_HEIGHT, INNER_HALF_XY, mesh_bounds, rotation_rows
+
+        bounds = mesh_bounds(object_vertices, final[3:], 1.)
+        clearance = min(half - max(abs(position + lo - center), abs(position + hi - center))
+                        for position, center, half, (lo, hi) in zip(final[:2], tray['center_xy'], INNER_HALF_XY, bounds))
+        bottom_error = float(final[2] + bounds[2][0] - table_height - FLOOR_HEIGHT)
+        upright_cos = np.dot(rotation_rows(obj0[3:])[2], rotation_rows(final[3:])[2])
+        tilt_deg = float(np.degrees(np.arccos(np.clip(upright_cos, -1, 1))))
+        lin_speed = float(np.linalg.norm(info['final_vel'][:3]))
+        ang_speed = float(np.linalg.norm(info['final_vel'][3:]))
+        tray_placement = {'clearance_m': float(clearance), 'bottom_error_m': bottom_error,
+                          'tilt_deg': tilt_deg, 'linear_speed_m_s': lin_speed, 'angular_speed_rad_s': ang_speed}
+        placed = bool(xy_error < ppcfg['place_tol_xy'] and clearance >= 0 and abs(bottom_error) <= .004
+                      and tilt_deg <= 10 and lin_speed < .02 and ang_speed < .2)
+    else:
+        placed = bool(xy_error < ppcfg['place_tol_xy'] and abs(final[2] - obj0[2]) < 0.06)
     z_rise_ok = bool(info['max_z_rise'] <= ppcfg.get('max_z_rise_success', 0.5))
     success = bool(lifted and placed and not info['moved_early'] and z_rise_ok)
     return {'success': success, 'lifted': lifted, 'placed': placed,
             'moved_early': bool(info['moved_early']), 'z_rise_ok': z_rise_ok,
             'max_z_rise': float(info['max_z_rise']),
             'final_object_pose': np.asarray(final).tolist(),
-            'place_err_xy': float(np.linalg.norm(final[:2] - place_xy)),
+            'place_err_xy': xy_error,
+            **({'tray_placement': tray_placement} if tray else {}),
             'steps_executed': int(info['steps_executed'])}

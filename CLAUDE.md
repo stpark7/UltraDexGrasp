@@ -4,31 +4,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-Two demonstration-generation pipelines share one tree. Neither trains policies.
-
-1. **Active work — Isaac pick-and-place** (`driver.py`, `isaacexec/`, `planner/`, `tools/`, `config/pickplace.yaml`).
+**Isaac pick-and-place** (`driver.py`, `isaacexec/`, `planner/`, `tools/`, `config/pickplace.yaml`).
    Isaac Sim 6.0.1 + SNU's RB5 + XHand dual-arm USD, **right arm only**, 8-stage pick-and-place.
-   BODex synthesizes grasps, cuRobo plans, PhysX executes at 20 Hz, and each successful grasp is
-   written as one demo (`episode.npz` + videos) under `datasets/raw/<run>/`.
-2. **Upstream/legacy — SAPIEN grasp rollout** (`rollout.py`, `env/`, `util/`). The original
-   UltraDexGrasp (ICRA 2026) bimanual UR5E + XHand pipeline; produces one MP4 per episode, no dataset.
-   Untouched by the Isaac port, but `util/bodex_util.py` (`GraspSynthesizer`) is shared by both.
+   BODex synthesizes grasps, cuRobo plans, PhysX executes at `sim.control_hz` (default 30 Hz; legacy runs 20 Hz), and each successful grasp is
+   written as one demo (`episode.npz`, `meta.json`, RGB videos) under `datasets/raw/<run>/`.
 
-**Authoritative docs are Korean and must stay in sync with code:**
-`ISAAC_PICKPLACE.md` (pipeline, stages, measured results, known limits) and
-`datasets/README.md` (**single source of truth for the data schema**; the code-side definition is
-`isaacexec/episode.py::SPEC`, emitted per run as `schema.json`). Update them when behavior changes.
+Keep the Korean storage guide in `README.md` in sync with `isaacexec/episode.py::SPEC`,
+which is emitted per run as `schema.json`.
 
 ## Conda environments
 
-Three envs, deliberately not merged (incompatible Python/torch/Isaac stacks — same reason as the
-sibling `rb_xhand_data_gen` project). Always run from the repo root.
+The workers run in two Conda environments with different Python and PyTorch versions.
+Always run from the repo root.
 
 | env | contains | used by |
 |---|---|---|
-| `isaac601` | Isaac Sim 6.0.1 | `isaacexec.*`, `tools.replay_episode` (sim replay), `tools.gravity_ft_spike`, `tools.fingertip_tactile_spike` |
+| `isaac601` | py3.12 + Isaac Sim 6.0.1 | `isaacexec.*`, `tools.replay_episode` (sim replay) |
 | `bodex` | py3.10 + BODex + cuRobo + torch/scipy | `planner.*`, `tests/`, `tools.import_object`, `--check-only` replay |
-| `ultradexgrasp` | SAPIEN 3.0.0b1 stack (`requirements.txt`) | legacy `rollout.py` |
 
 `driver.py` itself is stdlib-only and runs under any interpreter (it shells out to `conda run -n bodex`
 if `yaml` is missing). Anaconda base `python3` has yaml but **no numpy**; `/usr/bin/python3` has both,
@@ -45,16 +37,12 @@ not the shim.
 
 ```bash
 # --- generate data (spawns both workers itself) ---
-/usr/bin/python3 driver.py                          # objects.codes_batch1, seed 42
-/usr/bin/python3 driver.py --object-set batch2 --seed 11 --run-name pick_place_v0
-/usr/bin/python3 driver.py --objects core_can_10c9a321485711a88051229d056d81db
+/usr/bin/python3 driver.py --objects ycb_mug --seed 11 --run-name mug_demo
 
 # --- pre-flight gates (verdict is the RESULT line; kit swallows exit codes) ---
 conda run -n isaac601 python -m isaacexec.bringup_check          # BRINGUP RESULT: ALL PASS
 conda run -n bodex python planner/tools/validate_rb5_curobo.py   # VALIDATE_RB5 RESULT: ALL PASS
 conda run -n bodex python -m planner.tools.smoke_planner         # SMOKE_PLANNER RESULT: PASS
-conda run -n isaac601 python -m tools.gravity_ft_spike           # SPIKE RESULT: ...
-conda run -n isaac601 python -m tools.fingertip_tactile_spike    # SPIKE RESULT: ALL PASS (fingertip force / tactile channels)
 
 # --- validate recorded data ---
 conda run -n bodex python -m tools.replay_episode datasets/raw/<run> --check-only
@@ -64,9 +52,6 @@ conda run -n isaac601 python -m tools.replay_episode datasets/raw/<run>/<obj>/ep
 # --- add a custom object mesh ---
 conda run -n bodex python -m tools.import_object <mesh> --code <code>
 conda run -n bodex python -m tools.import_object --verify asset/object_mesh/custom/<code>
-
-# --- legacy SAPIEN pipeline ---
-conda activate ultradexgrasp && python rollout.py --hand 0 --object_scale_list '[0.08]'
 ```
 
 ### Tests
@@ -74,7 +59,7 @@ conda activate ultradexgrasp && python rollout.py --hand 0 --object_scale_list '
 Pure-unit (no GPU, no Isaac), run in `bodex`:
 
 ```bash
-conda run -n bodex python -m unittest discover -s tests            # all (54 tests, <1 s)
+conda run -n bodex python -m unittest discover -s tests
 conda run -n bodex python -m unittest tests.test_collision_policy  # one module
 conda run -n bodex python -m unittest tests.test_pickplace_stage_policy.PickPlaceStagePolicyTest.test_close_uses_table_world_and_audits_actual_hand_motion
 RUN_CUROBO_GPU_REGRESSION=1 conda run -n bodex python -m unittest tests.test_recorded_bowl_collision_gpu
@@ -88,7 +73,7 @@ which is **not present on this machine** (`outputs/` is gitignored); it skips by
 ## Isaac pipeline architecture
 
 Two long-lived worker processes, one per conda env, talking to `driver.py` through **JSON files** in
-`{work_dir}/rpc/` (`{exec,plan}_cmd_NNNN.json` → `{exec,plan}_res_NNNN.json`, written atomically via
+a temporary `{work_dir}/.rpc-*/` directory (`{exec,plan}_cmd_NNNN.json` → `{exec,plan}_res_NNNN.json`, written atomically via
 `os.replace`). Each worker polls, dispatches on `op`, and never exits on error — failures come back
 as `{ok: false, reason}`. A worker signals startup by touching `{exec,plan}_ready.json`.
 
@@ -101,21 +86,19 @@ driver.py                       any python; owns the episode loop, foldering, su
 ```
 
 **One scene yields many demos.** Per episode (= one object drop), the planner returns up to
-`planner.num_plans` (10) *different* grasps; the driver executes all of them, resetting the object to
+`planner.num_plans` (default 30) different grasps. The driver executes all of them, resetting the object to
 the planned pose before each (including `k=0`, which is what makes replay bit-reproducible).
 `run.successes_per_object` counts successful **grasps**, not episodes.
 
-**Output is split in two**, and this split is a deliberate requirement, not an accident:
+**Collection output** is split between the dataset and worker logs.
 
-- dataset (`run.dataset_dir` → `datasets/raw/<run>/`): **successes only** — `<obj>/epNN/gKK/{meta.json,
-  episode.npz, videos/}` plus run-level `config.yaml`, `robot_cfg.json`, `schema.json`, `episodes.csv`,
-  `assets/`. Demo `meta.json` carries only the minimal training/replay keys (`driver.dataset_meta`).
-- work dir (`run.out_dir` → `outputs/pickplace/<run>/`): `rpc/`, worker logs, `summary.json` (yield),
-  `failed/<obj>/epNN/gKK/` (every artifact of a failed grasp, videos included), and `meta/…` (full
-  diagnostic meta, the source `plan.npz`, `replay_report.json`).
-
-`driver.finalize_dir` moves content (never renames directories — a failed `gKK/` may already exist).
-Never route failures, RPC files, or diagnostics into the dataset folder.
+- `datasets/raw/<run>/` holds successful demos under `<obj>/epNN/gKK/`. Each demo has
+  `episode.npz` (including `camera_depth_<cam>`), `meta.json` (including `subtasks`), and one
+  `<cam>.mp4` per RGB camera. Shared files include `config.yaml`, `provenance.json`, `robot_cfg.json`,
+  `schema.json`, `episodes.csv`, and `assets/`.
+- `outputs/pickplace/<run>/` keeps `summary.json` and two worker logs by default. Failed attempts
+  are summarized without recordings. Plans and RPC messages are temporary. Only an explicit
+  `run.archive_bodex_candidates` request retains candidate archives under `meta/`.
 
 Stages, success criteria, per-stage collision worlds, and measured batch results are tabulated in
 `ISAAC_PICKPLACE.md`; don't restate them here, read that file.
@@ -125,23 +108,22 @@ Stages, success criteria, per-stage collision worlds, and measured batch results
 **Joint orders are remapped by index arrays, never by name at call sites.** Canonical order is
 `[arm 6, hand 12]` where hand = XHAND *default* order (`isaacexec/robot_const.py`, the single rad
 source — USD authored values are degrees). PhysX reports a BFS order, so `build_canonical_index()`
-maps by name and raises on any mismatch. The planner neutralizes BODex's SAPIEN permutation
-(`grasp_synthesizer.bodex_2_sim_q_idx = list(range(12))`) to keep BODex order == XHAND default, and
-plan NPZs ship the name arrays. In the legacy SAPIEN pipeline three *other* orderings exist
-(`bodex_2_sim_q_idx`, `*_HAND_DEFAULT_2_SIM_INDEX`, `*_HAND_SIM_2_ROBOT_WORLD_INDEX`) — editing a
-URDF's joint order silently rewires all of them.
+maps by name and raises on any mismatch. `GraspSynthesizer` returns the native BODex right XHand
+order, which matches XHAND default. Plan NPZs ship the joint-name arrays.
 
-**Frames.** BODex emits the *old* UR5E+XHand hand-root (`base`) world pose; the SNU
-`right_hand_link` (cuRobo `ee_link`) is `T_world_oldbase @ X` with constant `X` from
-`asset/curobo_rb5/bodex_wrist_offset.json`. cuRobo works in the robot base frame — the Isaac planner
-converts goals/worlds with `inv(T_world_base)` (the legacy pipeline instead locks six virtual
-`pos_*/rot_*` joints; do not mix the two conventions). Table top is `z = 0.845`; quaternions are
-**wxyz** everywhere.
+**Frames.** BODex emits the world pose of its XHand hand root (`base`). The SNU `right_hand_link`
+(cuRobo `ee_link`) is `T_world_bodexbase @ X` with constant `X` from
+`asset/curobo_rb5/bodex_wrist_offset.json`. cuRobo works in the robot base frame, so the planner
+converts goals and collision geometry with `inv(T_world_base)`. Table top is `z = 0.845` and
+quaternions use **wxyz** order.
 
-**BODex must be constructed and warmed up before cuRobo is imported.** Both `planner/pickplace_planner.py`
-`__init__` and `rollout.py`'s top-level block depend on this ordering; moving the torch/cuRobo/SAPIEN
-imports above it breaks initialization. `_shim_warp_torch()` patches `wp.torch.device_from_torch`
+**BODex must be constructed and warmed up before cuRobo is imported.**
+`PickPlacePlanner.__init__` performs this warmup.
+`_shim_warp_torch()` patches `wp.torch.device_from_torch`
 because warp 1.15 dropped that submodule (see the third_party note above).
+
+`GraspSynthesizer` loads `manip/sim_xhand_sim2real/fc_right.yml` from BODex_api. Its object
+assets use a watertight `mesh/simplified.obj`, `urdf/coacd.urdf`, and `info/simplified.json`.
 
 **Two frame-alignment conventions exist in recorded data.** Since 2026-09-16 `execute_plan` captures
 *before* stepping, so `state[i]`/images are the observation taken just **before** `action[i]` — `(state[i],
@@ -186,8 +168,7 @@ same validated path as `wrist_wrench`. It is expressed in the **link2 frame** wi
 kept as `fingertip_physx_normal_force`. Old runs lack these keys and their `fingertip_force` is the PhysX value.
 The 120-taxel `tactile_force` is the resultant distributed over `asset/tactile/taxels_right.npz` by penetration
 geometry (Winkler with relative gap; CoP-kernel fallback) — it always sums to `fingertip_force` exactly, but taxel
-shape/stiffness are assumptions, not physics. All of it is a pure observer (reads only), so it cannot change yield;
-`tools/fingertip_tactile_spike.py` T6 proves bit-identical trajectories with it on/off. The layout file lists fingers
+shape and stiffness are model assumptions. The tactile code reads the simulation state. The layout file lists fingers
 as `[index mid ring pinky thumb]`; `TaxelLayout.load` reorders to `FINGER_NAMES` — never index it raw.
 
 **Gravity is on for the right arm** (`sim.gravity`) so wrist/tcp wrenches read real self-weight
@@ -203,47 +184,22 @@ discarded wholesale rather than fixed. Before proposing any change to a filter, 
 collision policy, (1) replay the `batch2_top10` corpus to measure the new rejection rate against its
 352-plans/480-attempts baseline, and (2) run a one-object sanity generation (include a lying 0.08
 `core_can`) for end-to-end yield. Report yield per small step instead of stacking a large refactor.
-Neither corpus lives in this tree (`outputs/` is gitignored) — ask where it is before assuming.
+Neither corpus lives in this tree (`outputs/` is gitignored) — ask where it is before assuming. As of 2026-09-19
+`batch2_top10` is gone from this machine entirely (last seen 08-30), and its 352/480 predates the 09-01 collision policy
+anyway; the substitute used for the squeeze-limit/close-lock change is a paired re-plan of stored scenes on identical BODex
+candidates (`outputs/pickplace/fix_yield_check_20260919/replan_pairs.py` + `exec_pairs.py`).
 
 **Large inputs and all outputs are gitignored**: `asset/` (the RB5+XHand scene USD, the 2397-object
 DGN_2k mesh corpus, `asset/object_mesh/custom/`), `third_party/`, `outputs/`, `datasets/raw/`, `*.mp4`.
 Git history says nothing about them; check the filesystem before assuming an asset or a past run exists.
 
-**`docs/` is gitignored too** and currently holds only `world_frame.png`. Code and docs reference
-`docs/adding_objects.md` and `docs/how_ultradexgrasp_works.md`, which are not in the tree — don't
-follow those links. `.superpowers/sdd/` holds historical task briefs/reviews of the Isaac port,
-useful as archaeology only.
+`TEAM_HANDOFF.md` lists the exact local assets needed for collection and shows how to register a custom mesh.
 
 ## Config
 
 `config/pickplace.yaml` is read by all three processes and copied into every run's dataset folder.
-Extensively commented (Korean) — the knobs that change behavior most: `objects.codes_<set>` /
-`--object-set`, `objects.scale_by_code` + `collision_by_code` (concave meshes need
-`convexDecomposition`), `planner.num_plans` / `max_candidates_try` / `grasp_min_sep_*` (grasp
-diversity), `record.cameras` (head only by default; each enabled camera costs render time and disk),
-`record.link_wrenches` (doubles `episode.npz`), `tactile.{enable,skin_k,on_pad_tol,f_min}` (fingertip/tactile
-observer; `enable: false` drops all `fingertip_*`/`tactile_*` keys), `run.{episodes_per_object,successes_per_object,
-scale_fallback*}`.
-
-`env/config/env.yaml` configures the legacy SAPIEN pipeline only.
-
-## Legacy SAPIEN pipeline (`rollout.py`)
-
-Kept working; touch only when asked. Five strategies via `--hand`: 0/1 left/right whole-hand (scale
-0.08), 2 bimanual (0.25), 3/4 left/right three-finger tripod (0.04) — see `rollout.sh`.
-**`--hand` must be the first CLI option**: `rollout.py:9` reads `sys.argv[2]` at import time, before
-click parses. Per episode it places the object on an x/y grid cell, synthesizes 100 grasps, filters
-(pregrasp IK → pregrasp collision → grasp IK), ranks by EE pose distance, then plans/executes four
-stages (init→pregrasp→grasp→squeeze→lift) and muxes camera `Primary_0` to
-`demo_{idx}_{success}.mp4` in the CWD. Episodes abort mid-flight on `check_object_moved` or
-"redundant motion", leaving no file.
-
-Each arm uses three non-interchangeable cuRobo configs (`ur5e_with_base_*` = arm-only IK/FK,
-`ur5e_with_xhand_*` = arm with hand locked at the stage key qpos for collision, `*_without_lock` =
-full 18-DoF for distance queries), and two `MotionGen` instances (world-aware vs. lift, which
-deliberately has no world model). Objects need BODex's layout: `mesh/simplified.obj`,
-`urdf/coacd.urdf`, `info/simplified.json`; the mesh must be watertight. Grasp-strategy specifics live
-in the installed BODex_api (`manip/sim_xhand_sim2real/fc_*.yml`), not here. Dropping `point_cloud`
-from `obs_type` in `env/config/env.yaml` is the single biggest iteration speedup — `rollout.py` only
-consumes `color_image`. `h5py`/`hydra-core` in `requirements.txt` are unused; PyTorch3D, cuRobo and
-BODex_api are required but **not** listed there (see README install order).
+Choose the object with `--objects` and use a distinct run name for each collection.
+Set fixed scale, mass, and collision approximation per object in `objects`.
+Tune the plan count and grasp selection in `planner`, the head camera in `record`,
+and the scene and demo limits in `run`. The tactile model parameters default to the values in
+`isaacexec/tactile_model.py`.

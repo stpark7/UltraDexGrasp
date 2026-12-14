@@ -1,6 +1,6 @@
 {
-  "description": "Pose of the SNU rb_xhand_right_arm.urdf 'right_hand_link' frame expressed in the BODex wrist frame (the 'base' link of ur5e_with_xhand_right.urdf). Apply as T_world_right_hand_link = T_world_bodexbase @ matrix.",
-  "from_frame": "ur5e_with_xhand_right.urdf:base (BODex wrist output frame)",
+  "description": "Pose of the SNU rb_xhand_right_arm.urdf 'right_hand_link' frame expressed in the BODex wrist frame (the 'base' link of bodex_xhand_wrist_calibration.urdf). Apply as T_world_right_hand_link = T_world_bodexbase @ matrix.",
+  "from_frame": "bodex_xhand_wrist_calibration.urdf:base (BODex wrist output frame)",
   "to_frame": "rb_xhand_right_arm.urdf:right_hand_link",
   "matrix": [
     [

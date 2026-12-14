@@ -26,7 +26,6 @@ Last line is `VALIDATE_RB5 RESULT: ALL PASS` or `VALIDATE_RB5 RESULT: FAIL <gate
 
 from __future__ import annotations
 
-import math
 import os
 import sys
 
@@ -65,12 +64,10 @@ WORLD_BASE_QUAT_WXYZ = np.array([0.70710677, 0.0, 0.0, -0.70710677])
 
 
 def load_robot_dict(lock_hand: bool = False, fk_links: "list | None" = None) -> dict:
-    """Load the YAML and apply the asset-path prefixing the consumer is expected to do.
+    """Load the YAML with the same absolute asset paths as the planner.
 
-    env/base_env.py prefixes with the repo-relative "asset"; an absolute prefix is
-    used here so the script works from any CWD (cuRobo's join_path keeps absolute
-    paths as-is, while a relative one would be resolved against cuRobo's own
-    content directory).
+    Absolute paths keep cuRobo from resolving the assets against its own content
+    directory and let this script run from any working directory.
     """
     cfg = load_yaml(ROBOT_YML)["robot_cfg"]
     k = cfg["kinematics"]

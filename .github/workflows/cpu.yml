@@ -1,0 +1,40 @@
+name: CPU checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        python: ['3.10', '3.12']
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Export the public source tree
+        run: python scripts/export_source.py "$RUNNER_TEMP/udg"
+      - name: Check the minimal installation before adding test dependencies
+        working-directory: ${{ runner.temp }}/udg
+        run: |
+          python -m pip install -e .
+          udg doctor --cpu
+          udg example "$RUNNER_TEMP/demo"
+          udg validate "$RUNNER_TEMP/demo"
+          python examples/load_dataset.py "$RUNNER_TEMP/demo"
+      - name: Install CPU dependencies
+        working-directory: ${{ runner.temp }}/udg
+        run: |
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[test]'
+      - name: Test the source distribution without private assets
+        working-directory: ${{ runner.temp }}/udg
+        run: python -m unittest discover -s tests

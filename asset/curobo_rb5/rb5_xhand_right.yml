@@ -1,15 +1,14 @@
 # cuRobo robot_cfg for the Rainbow Robotics RB5-850E + Robotera XHand (right arm).
 #
 # urdf_path / asset_root_path are repo-relative to `asset/`; the consumer prefixes
-# them (see env/base_env.py in the SAPIEN pipeline, and
-# planner/tools/validate_rb5_curobo.py which prefixes with an absolute path).
+# them in planner/pickplace_planner.py and planner/tools/validate_rb5_curobo.py.
 #
 # The URDF has a LINK named `base` (the pedestal root) and, separately, a REVOLUTE
 # JOINT also named `base` (link0 -> link1). cuRobo 0.7.8 keeps link and joint names
 # in separate namespaces and parses this fine, so the URDF is used unpatched.
 #
 # The collision_spheres block below is generated. Regenerate it in place with
-#   conda run -n bodex python planner/tools/gen_spheres.py
+#   conda run -n bodex python planner/tools/gen_spheres.py --mesh-root /path/to/rb_xhand
 robot_cfg:
   kinematics:
     usd_path: null
@@ -36,9 +35,7 @@ robot_cfg:
     # static links embedded in the workbench volume: the world model carries a table
     # cuboid whose top is at z = 0.845, so spheres on them would permanently
     # penetrate it and every MotionGen plan would start infeasible. Neither can move
-    # relative to the table, so collision checking them carries no information. The
-    # UR5E reference config in asset/ur5e_with_xhand_urdf_offset_sim2real likewise
-    # starts its collision links at the shoulder.
+    # relative to the table, so collision checking them carries no information.
     collision_link_names: [
       'link1', 'link2', 'link3', 'link4', 'link5', 'link6',
       'tcp',

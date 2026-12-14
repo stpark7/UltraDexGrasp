@@ -39,6 +39,32 @@ def densify_joint_paths(arm_q, hand_q, max_joint_step):
     return np.asarray(dense_arm), np.asarray(dense_hand)
 
 
+def select_squeeze_scales(q0, q1, scales, self_collides):
+    """Per candidate, the largest squeeze extrapolation s with a self-collision-free hand.
+
+    squeeze q = q1 + s * (q1 - q0). ``scales`` is tried in the given (descending) order;
+    ``self_collides(q_hand (M, 12)) -> bool (M,)`` is called once on every candidate x scale.
+    A candidate whose every scale collides gets the last (smallest) scale — the squeeze
+    audit downstream still rejects it. Returns (s (N,), q_squeeze (N, 12)).
+    """
+    q0 = np.asarray(q0, dtype=float)
+    q1 = np.asarray(q1, dtype=float)
+    scales = np.asarray([float(s) for s in scales], dtype=float)
+    if scales.ndim != 1 or len(scales) == 0:
+        raise ValueError('scales must be a non-empty list')
+    if np.any(scales < 0.0) or np.any(np.diff(scales) >= 0.0):
+        raise ValueError('scales must be non-negative and strictly descending')
+    if q0.shape != q1.shape or q0.ndim != 2:
+        raise ValueError('q0 and q1 must be matching (N, dof) arrays')
+
+    n, n_s = len(q1), len(scales)
+    q_all = q1[:, None, :] + scales[None, :, None] * (q1 - q0)[:, None, :]
+    collides = np.asarray(self_collides(q_all.reshape(n * n_s, -1)), dtype=bool).reshape(n, n_s)
+    first_free = np.where(collides.all(axis=1), n_s - 1, np.argmax(~collides, axis=1))
+    s = scales[first_free]
+    return s, q1 + s[:, None] * (q1 - q0)
+
+
 @contextmanager
 def scoped_collision_activation_distance(motion_gen, distance):
     """Temporarily override all MotionGen world-collision activation margins."""

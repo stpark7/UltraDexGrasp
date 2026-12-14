@@ -5,41 +5,40 @@
 ops: robot_cfg / reset / execute / shutdown  (driver.py 참조)
 """
 import argparse
-import json
+from functools import partial
 import os
-import time
-
-from isaacexec.sim_app import launch_app
-launch_app()
 
 import numpy as np
 import yaml
 
-from isaacexec.episode import (DEPTH_SPEC, FINGERTIP_FORCE_SOURCE, FRAME_CONVENTION, SPEC, TACTILE_SIGN, VEL_REFERENCE,
-                               execute_plan, judge)
-from isaacexec.pickplace_env import PickPlaceEnv
+from isaacexec.episode import execute_plan, judge, recording_schema
+from util.file_rpc import serve
 
 
-def write_json_atomic(path, obj):
-    tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(obj, f, indent=1)
-    os.replace(tmp, path)
+def create_environment(config, *, environment_wrapper=None):
+    """Isaac을 시작한 뒤에만 시뮬레이터 모듈을 가져온다. RPC 핸들러는 CPU에서도 사용 가능하다."""
+    from isaacexec.sim_app import launch_app
+    launch_app()
+    from isaacexec.pickplace_env import PickPlaceEnv
+
+    env_type = PickPlaceEnv if environment_wrapper is None else environment_wrapper(PickPlaceEnv)
+    return env_type(config)
 
 
 def do_robot_cfg(env, cmd, config):
-    # frame_convention / vel_reference: 데모마다 episode.npz 에도 들어가지만, run 폴더만 봐도 규약을 알 수 있게 여기에도 남긴다
-    return {'ok': True, 'robot_cfg': env.get_robot_cfg(),
-            'schema': {'episode.npz': SPEC, 'videos/<cam>_depth.npz': DEPTH_SPEC,
-                       'frame_convention': FRAME_CONVENTION, 'vel_reference': VEL_REFERENCE,
-                       'fingertip_force_source': FINGERTIP_FORCE_SOURCE if env.tactile_enabled else None,
-                       'tactile_sign': TACTILE_SIGN if env.tactile_enabled else None}}
+    return {'ok': True, 'robot_cfg': env.get_robot_cfg(), 'schema': recording_schema(env.tactile_enabled)}
 
 
 def do_reset(env, cmd, config):
-    env.spawn_object(os.path.join(cmd['object_dir'], 'mesh', 'simplified.obj'),
+    object_friction = config['sim'].get('object_friction', {})
+    object_dir = cmd['object_dir']
+    object_code = os.path.basename(os.path.normpath(object_dir))
+    mass_by_code = config.get('objects', {}).get('mass_by_code', {})
+    env.spawn_object(os.path.join(object_dir, 'mesh', 'simplified.obj'),
                      cmd['scale'], cmd['position'], cmd['orientation_wxyz'],
-                     friction=(1.5, 1.3),  # 파지 슬립 방지 (SAPIEN 기본 2.0에 준함)
+                     mass=mass_by_code.get(object_code),
+                     friction=(object_friction.get('static', 1.5),
+                               object_friction.get('dynamic', 1.3)),
                      approximation=cmd.get('collision_approximation', 'convexHull'))
     info = env.reset_to_home(settle_object=True)
     for _ in range(10):
@@ -62,55 +61,34 @@ def do_reset(env, cmd, config):
 
 
 def do_execute(env, cmd, config):
-    plan = np.load(cmd['plan_npz'])
-    arm_q, hand_q, stage_ids = plan['arm_q'], plan['hand_q'], plan['stage_ids']
+    with np.load(cmd['plan_npz']) as plan:
+        arm_q, hand_q, stage_ids = plan['arm_q'], plan['hand_q'], plan['stage_ids']
     left_home = env.init_qpos[0]
     rec, info = execute_plan(env, left_home, arm_q, hand_q, stage_ids,
-                             record_cfg=config.get('record'), hold_steps=20)
-    res = judge(info, cmd['place_xy'], config['pickplace'])
-    files = rec.save(cmd['out_dir'], fps=config['run']['video_fps'])  # episode.npz + videos/
-    res.update({'ok': True, 'num_frames': len(rec), 'files': files})
+                             record_cfg=config.get('record'), hold_steps=round(env.control_hz))
+    tray = config.get('sim', {}).get('tray')
+    placement = {'tray': tray, 'table_height': env.table_height,
+                 'object_vertices': env.object_vertices} if tray else {}
+    res = judge(info, cmd['place_xy'], config['pickplace'], **placement)
+    if res['success']:
+        res.update(rec.save(cmd['out_dir'], fps=env.control_hz, place_xy=cmd['place_xy']))
+    res.update(ok=True, num_frames=len(rec), control_hz=env.control_hz)
     return res
 
 
-def main():
+def main(*, environment_wrapper=None, handlers=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--run-dir', required=True)
     parser.add_argument('--config', default='config/pickplace.yaml')
     args, _ = parser.parse_known_args()
 
-    config = yaml.safe_load(open(args.config))
+    with open(args.config) as f:
+        config = yaml.safe_load(f)
     os.makedirs(args.run_dir, exist_ok=True)
-    env = PickPlaceEnv(config)
-    write_json_atomic(os.path.join(args.run_dir, 'exec_ready.json'), {'ready': True})
-    print('EXEC WORKER READY', flush=True)
-
-    ops = {'robot_cfg': do_robot_cfg, 'reset': do_reset, 'execute': do_execute}
-    seq = 0
-    while True:
-        cmd_path = os.path.join(args.run_dir, f'exec_cmd_{seq:04d}.json')
-        res_path = os.path.join(args.run_dir, f'exec_res_{seq:04d}.json')
-        if not os.path.exists(cmd_path):
-            time.sleep(0.2)
-            continue
-        cmd = json.load(open(cmd_path))
-        op = cmd.get('op')
-        print(f'EXEC cmd {seq}: {op}', flush=True)
-        try:
-            if op == 'shutdown':
-                write_json_atomic(res_path, {'ok': True})
-                break
-            elif op in ops:
-                res = ops[op](env, cmd, config)
-            else:
-                res = {'ok': False, 'reason': f'unknown op {op}'}
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            res = {'ok': False, 'reason': f'{type(e).__name__}: {e}'}
-        write_json_atomic(res_path, res)
-        seq += 1
-    print('EXEC WORKER SHUTDOWN', flush=True)
+    env = create_environment(config, environment_wrapper=environment_wrapper)
+    if handlers is None:
+        handlers = {'robot_cfg': do_robot_cfg, 'reset': do_reset, 'execute': do_execute}
+    serve(args.run_dir, 'exec', {op: partial(fn, env, config=config) for op, fn in handlers.items()})
 
 
 if __name__ == '__main__':

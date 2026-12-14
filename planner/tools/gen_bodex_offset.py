@@ -1,9 +1,9 @@
 """Derive the constant transform that maps a BODex wrist pose onto the SNU hand root.
 
-BODex grasp synthesis was set up against the UR5E+XHand URDF in
-``asset/ur5e_with_xhand_urdf_offset_sim2real/ur5e_with_xhand_right.urdf`` and emits
-the world pose of that URDF's hand-root link, which is named ``base`` (child of
-``wrist_3_link`` via ``arm_hand_joint``). The RB5 URDF's hand root is
+The BODex wrist reference in
+``asset/curobo_rb5/bodex_xhand_wrist_calibration.urdf`` preserves the joint
+frames from the UR5e+XHand calibration. BODex emits the world pose of the
+hand-root link named ``base`` in that reference. The RB5 URDF's hand root is
 ``right_hand_link``.
 
 Both URDFs describe the same physical XHand, but every hand link frame in one is
@@ -49,8 +49,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import urdf_fk as fk  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OLD_URDF = os.path.join(REPO, "asset", "ur5e_with_xhand_urdf_offset_sim2real",
-                        "ur5e_with_xhand_right.urdf")
+CALIBRATION_URDF = os.path.join(REPO, "asset", "curobo_rb5",
+                                "bodex_xhand_wrist_calibration.urdf")
 SNU_URDF = os.path.join(REPO, "asset", "curobo_rb5", "rb_xhand_right_arm.urdf")
 OUT = os.path.join(REPO, "asset", "curobo_rb5", "bodex_wrist_offset.json")
 
@@ -95,7 +95,7 @@ def solve_basis_change(old, snu, zero) -> np.ndarray:
 
 
 def main() -> None:
-    old = fk.load(OLD_URDF)
+    old = fk.load(CALIBRATION_URDF)
     snu = fk.load(SNU_URDF)
     zero = {n: 0.0 for n in HAND_JOINTS}
     limits = {j.name: (j.limit.lower, j.limit.upper)
@@ -130,12 +130,13 @@ def main() -> None:
             link_rot = max(link_rot, fk.rotation_error(A[:3, :3], B[:3, :3]))
 
     quat = fk.matrix_to_quat_wxyz(X)
+    calibration_urdf = os.path.basename(CALIBRATION_URDF)
     payload = {
         "description": ("Pose of the SNU rb_xhand_right_arm.urdf 'right_hand_link' frame "
                         "expressed in the BODex wrist frame (the 'base' link of "
-                        "ur5e_with_xhand_right.urdf). Apply as "
+                        f"{calibration_urdf}). Apply as "
                         "T_world_right_hand_link = T_world_bodexbase @ matrix."),
-        "from_frame": "ur5e_with_xhand_right.urdf:base (BODex wrist output frame)",
+        "from_frame": f"{calibration_urdf}:base (BODex wrist output frame)",
         "to_frame": "rb_xhand_right_arm.urdf:right_hand_link",
         "matrix": [[float(v) for v in row] for row in X],
         "position": [float(v) for v in X[:3, 3]],

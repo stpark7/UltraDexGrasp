@@ -14,18 +14,13 @@
   G7 손끝 힘/촉각 관찰자(tactile.enable): 무접촉 홈 자세에서 손가락별 |fingertip_force| < 0.1 N (link2 서브트리 자중이
      정확히 제거됐는가), 촉각 전부 0·status 0·CoP NaN, 레이아웃 (5,120), 물체 기하 로드
 """
+import argparse
 import json
 import os
-import sys
 
 from isaacexec.sim_app import launch_app
-launch_app()
-
-import numpy as np
-import yaml
-from scipy.spatial.transform import Rotation as R
-
-from isaacexec.pickplace_env import PickPlaceEnv
+from ultradexgrasp.core.assets import DEFAULT_OBJECT_SCALE, resolve_warmup_object_dir
+from ultradexgrasp.core.config import load_config
 
 RESULTS = []
 
@@ -35,8 +30,16 @@ def gate(name, ok, detail=''):
     print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail}")
 
 
-def main():
-    config = yaml.safe_load(open('config/pickplace.yaml'))
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Check the configured Isaac scene and warm-up object.')
+    parser.add_argument('--config', default='config/pickplace.yaml')
+    config = load_config(parser.parse_args(argv).config)
+    launch_app()
+    import numpy as np
+    from scipy.spatial.transform import Rotation as R
+    from isaacexec.pickplace_env import PickPlaceEnv
+
+    RESULTS.clear()
     out_dir = 'outputs/bringup'
     os.makedirs(out_dir, exist_ok=True)
 
@@ -108,10 +111,10 @@ def main():
         gate('G7_fingertip_tactile_idle', True, 'tactile.enable=false (skip)')
 
     # G4 물체 정착
-    obj_root = config['objects']['root']
-    code = config['objects']['warmup_code']
-    scale = config['objects']['scale_preferred']
-    obj_dir = os.path.join(obj_root, code)
+    objects = config['objects']
+    scale = (objects.get('scale_by_code') or {}).get(
+        objects.get('warmup_code'), objects.get('scale_preferred', DEFAULT_OBJECT_SCALE))
+    obj_dir = resolve_warmup_object_dir(config)
     poses = json.load(open(os.path.join(obj_dir, 'info', 'tabletop_pose.json')))
     stable = poses[0]
     pick_x = 0.25
