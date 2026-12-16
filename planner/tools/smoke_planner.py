@@ -62,6 +62,7 @@ def main():
     obj_pose[2] = r['table_height'] + stable[2] * scale
     obj_pose[3:] = stable[3:]
     print(f'object {code} dir={obj_dir} scale={scale} pose={np.round(obj_pose, 4).tolist()}')
+    tray = config['sim'].get('tray')
     scene = {
         'object_dir': obj_dir,
         'object_scale': scale,
@@ -69,7 +70,7 @@ def main():
         'T_world_base': r['T_world_base'],
         'start_arm_q': r['start_arm_q'],
         'ee_pose_world': r['ee_pose_world'],
-        'place_xy': config['pickplace']['place_xy'],
+        'place_xy': tray['center_xy'] if tray else config['pickplace']['place_xy'],
         'table_height': r['table_height'],
         'plan_dir': os.path.join(repo, 'outputs', 'smoke_plan'),
     }
@@ -81,6 +82,15 @@ def main():
         return
 
     ok = True
+    if 'bowl_deep' in res['filter_counts']:
+        angles = [pl['bowl_yaw_deg'] for pl in res['plans']]
+        ok &= len(set(angles)) == len(angles)
+        print(f"bowl yaw (deg)={angles}")
+    else:
+        errors = np.array([pl['grasp_error'] for pl in res['plans']])
+        increasing = config['planner'].get('grasp_error_order', 'ascending') == 'ascending'
+        ok &= np.isfinite(errors).all() and np.all(np.diff(errors) * (1 if increasing else -1) >= 0)
+        print(f"grasp_error first={errors[0]:.6f} last={errors[-1]:.6f} order_ok={ok}")
     poses = []
     for pl in res['plans']:
         d = np.load(pl['plan_path'])

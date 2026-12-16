@@ -1,9 +1,7 @@
-"""에피소드 실행 + 데이터 기록 (executor / replay 공용).
+"""에피소드 실행과 데이터 기록.
 
 이 모듈은 Isaac을 직접 import하지 않는다(numpy만) — env 객체(PickPlaceEnv)가 센서 읽기를 담당하고,
-여기서는 "명령을 한 스텝씩 넣고 → 상태를 캡처하고 → 파일로 저장"하는 루프만 갖는다.
-worker.py(데이터 생성)와 tools/replay_episode.py(재생 검증)가 같은 함수를 쓰므로 두 경로의
-프레임 정렬·저장 형식이 어긋날 수 없다.
+여기서는 상태를 캡처한 뒤 명령을 한 스텝씩 실행하고 결과를 파일로 저장한다.
 
 프레임 규약(frame_convention = 'obs_before_action'): 인덱스 i 의 state/영상은 "명령 action[i] 를 넣기 직전"의
 측정값이다 — 즉 (state[i], action[i]) 가 그대로 정책의 (관측, 행동) 페어다. 그래서 루프는 캡처 → 스텝 순서로 돌고,
@@ -11,7 +9,7 @@ worker.py(데이터 생성)와 tools/replay_episode.py(재생 검증)가 같은 
 계획 T 스텝 + 정착 홀드(hold_steps, stage_id 8 'settle') + 종단 1행 = N 프레임이며, episode.npz / depth / 영상의
 프레임 수는 전부 N 으로 같다(moved_early 로 조기 중단되면 N < T+1).
 2026-09-16 이전 데이터는 규약이 반대('obs_after_action': i 가 action[i] 실행 '직후')이고 episode.npz 에
-frame_convention 키가 없다 — 그 데이터로 학습하려면 한 프레임 밀어서 써야 한다(datasets/README.md §3).
+frame_convention 키가 없다 — 그 데이터로 학습하려면 한 프레임 밀어서 써야 한다.
 
 속도 기준점(vel_reference = 'link_origin'): object_vel/wrist_vel/tcp_vel 의 선속도는 각 pose 와 '같은 점'
 (링크 원점 / 물체 메쉬 원점)에서 잰 값이다. PhysX 원값은 COM 기준이라 회전 중 pose 미분과 어긋나므로
@@ -41,7 +39,7 @@ STAGE_SETTLE = 8
 FINGER_NAMES = ['thumb', 'index', 'mid', 'ring', 'pinky']
 
 # episode.npz 스키마 — 키: (shape, 단위, 프레임, 설명). T = 프레임 수. 측정값은 전부 float32.
-# run/schema.json 에 그대로 기록되고, tools/replay_episode --check-only 가 키 존재/모양을 대조한다.
+# 수집 시 run/schema.json에 기록한다.
 # 순서 = 데이터셋 요구 항목 순서: 공통 → 행동/상태 → 위치 → 속도 → 힘/토크 → 카메라 → 이름/상수.
 SPEC = {
     'timestamp':        ['(T,)', 's', '-', '프레임 시각 = i/control_hz (0부터). 인덱스 i 의 state/영상은 명령 action[i] 를 넣기 직전의 측정 (frame_convention)'],
@@ -104,7 +102,7 @@ OPTIONAL_KEYS = ('camera_depth_<cam>', 'camera_rgb_<cam>', 'depth_scale', 'depth
                  'link_wrench', 'link_names', 'fingertip_force', 'arm_tau_ff', 'hand_tau_ff', 'frame_convention',
                  'vel_reference', 'fingertip_cop', 'fingertip_wrench', 'fingertip_pose', 'tactile_force',
                  'tactile_status', 'tactile_diag', 'fingertip_physx_normal_force', 'fingertip_force_source', 'tactile_sign')
-# 무접촉 프레임에서 NaN 이 정상인 키 (replay_episode --check-only 의 finite 검사 예외)
+# 무접촉 프레임에서 NaN이 정상인 키
 NAN_OK_KEYS = ('fingertip_cop', 'tactile_diag')
 
 
@@ -308,6 +306,31 @@ def execute_plan(env, left_q, arm_q, hand_q, stage_ids, record_cfg=None, hold_st
     final_vel = np.concatenate((rec.last('object_lin_vel'), rec.last('object_ang_vel')))
     return rec, {'moved_early': moved_early, 'max_z_rise': max_z_rise, 'obj0': obj0,
                  'final': final, 'final_vel': final_vel, 'steps_executed': steps}
+
+
+def assess_carry(buf, max_drift, lift_threshold):
+    """Measure motion of the object origin in the wrist frame before release."""
+    from isaacexec.ostbit import rotation_rows
+
+    if not np.isfinite(max_drift) or max_drift <= 0:
+        raise ValueError('max_carry_drift_by_code values must be positive metres')
+    stages = np.asarray(buf['stage_ids'])
+    # Observations precede commands. Include the observation at the first release
+    # command to catch a loss on the last lowering step, then stop tracking.
+    first = [np.flatnonzero(stages == sid) for sid in (3, 4, 5, 6)]
+    if not all(len(ix) for ix in first):
+        return {'stable': False, 'reason': 'incomplete_carry'}
+    start, transport, lower, release = (ix[0] for ix in first)
+    if not start < transport < lower < release:
+        return {'stable': False, 'reason': 'invalid_stage_order'}
+    obj = np.asarray(buf['object_pose'], dtype=float)[:, :3]
+    wrist = np.asarray(buf['wrist_pose'][start:release + 1], dtype=float)
+    rotations = np.array([rotation_rows(q) for q in wrist[:, 3:]])
+    relative = np.einsum('nji,nj->ni', rotations, obj[start:release + 1] - wrist[:, :3])
+    peak = float(np.linalg.norm(relative - relative[0], axis=1).max())
+    min_rise = float(obj[transport:lower + 1, 2].min() - obj[0, 2])
+    return {'stable': bool(peak <= max_drift and min_rise > lift_threshold),
+            'max_drift_m': peak, 'min_transport_rise_m': min_rise}
 
 
 def judge(info, place_xy, ppcfg, *, tray=None, table_height=None, object_vertices=None):

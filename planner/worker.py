@@ -24,7 +24,10 @@ def main():
     # 무거운 초기화 (BODex 워밍업 → cuRobo 빌드; 순서 불변)
     from planner.pickplace_planner import PickPlacePlanner
     planner = PickPlacePlanner(config, repo_root='.')
-    serve(args.run_dir, 'plan', {'plan': lambda cmd: planner.plan(cmd['scene'])})
+    serve(args.run_dir, 'plan', {
+        'plan': lambda cmd: planner.plan(cmd['scene']),
+        'audit_recording': lambda cmd: planner.audit_recording(cmd['episode_path']),
+    })
 
 
 if __name__ == '__main__':

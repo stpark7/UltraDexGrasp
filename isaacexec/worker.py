@@ -11,7 +11,7 @@ import os
 import numpy as np
 import yaml
 
-from isaacexec.episode import execute_plan, judge, recording_schema
+from isaacexec.episode import assess_carry, execute_plan, judge, recording_schema
 from util.file_rpc import serve
 
 
@@ -40,6 +40,7 @@ def do_reset(env, cmd, config):
                      friction=(object_friction.get('static', 1.5),
                                object_friction.get('dynamic', 1.3)),
                      approximation=cmd.get('collision_approximation', 'convexHull'))
+    env.object_code = object_code
     info = env.reset_to_home(settle_object=True)
     for _ in range(10):
         env.world.render()
@@ -70,6 +71,11 @@ def do_execute(env, cmd, config):
     placement = {'tray': tray, 'table_height': env.table_height,
                  'object_vertices': env.object_vertices} if tray else {}
     res = judge(info, cmd['place_xy'], config['pickplace'], **placement)
+    limits = config['pickplace'].get('max_carry_drift_by_code') or {}
+    limit = limits.get(env.object_code)
+    if limit is not None and not res['moved_early']:
+        res['carry'] = assess_carry(rec.buf, limit, config['pickplace']['lift_success_thresh'])
+        res['success'] = res['success'] and res['carry']['stable']
     if res['success']:
         res.update(rec.save(cmd['out_dir'], fps=env.control_hz, place_xy=cmd['place_xy']))
     res.update(ok=True, num_frames=len(rec), control_hz=env.control_hz)

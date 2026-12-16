@@ -7,7 +7,7 @@ def set_articulation_self_collision(stage, root_joint_prim_path, enabled):
     """articulation root(root_joint)의 enabledSelfCollisions 설정.
 
     v3(sdf_mesh) 에셋은 index 콜라이더가 mid-finger 지오메트리라 self-collision을 켜면
-    손가락 사이 상시 오접촉이 발생한다(USD_ANALYSIS.md 결함 #2). 플래너(cuRobo)가
+    손가락 사이 상시 오접촉이 발생한다. 플래너(cuRobo)가
     self-collision 회피를 담당하므로 sim 쪽은 끈다.
     """
     prim = stage.GetPrimAtPath(root_joint_prim_path)

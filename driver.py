@@ -5,7 +5,7 @@ Isaac과 플래너 워커를 시작하고, 한 씬에서 계획된 파지를 모
 
     python3 driver.py --objects ycb_mug --run-name mug_demo
 
-준비물과 예시는 TEAM_HANDOFF.md, 데이터 스키마는 datasets/README.md에 있다.
+준비물, 실행 예시와 데이터 구조는 README.md에 있다.
 """
 import argparse
 import json

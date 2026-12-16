@@ -11,8 +11,6 @@ from util.file_rpc import conda_python
 WORKER_COMMANDS = {
     'bringup': ('isaac601', 'isaacexec.bringup_check', 'Check the configured Isaac scene'),
     'check-planner': ('bodex', 'planner.tools.validate_rb5_curobo', 'Run RB5 planner GPU checks'),
-    'replay': ('isaac601', 'tools.replay_episode', 'Replay a recorded run in Isaac Sim'),
-    'import-object': ('bodex', 'tools.import_object', 'Register a mesh for collection'),
 }
 
 
@@ -26,18 +24,12 @@ def main(argv=None):
     doctor.add_argument('--objects', '--object', nargs='+')
     example = sub.add_parser('example', help='Create a synthetic 30 Hz run without Isaac')
     example.add_argument('directory', type=Path, help='New output directory')
-    validate = sub.add_parser('validate', help='Check recorded arrays, annotations and videos on CPU')
-    validate.add_argument('directory', type=Path)
-    validate.add_argument('--max', type=int, default=0, help='Limit episode count (0 means all)')
-    validate.add_argument('--include-failed', action='store_true')
-    validate.add_argument('--report-dir', type=Path)
     assets = sub.add_parser('assets', help='Inspect or install reference assets from a local source')
     assets.add_argument('action', choices=('list', 'verify', 'install'))
     assets.add_argument('groups', nargs='*', help='Group names (default all)')
     assets.add_argument('--source', type=Path, help='Authorized copy of the asset/ directory')
     # Forward tool-specific options, including --help, to the original parsers.
     sub.add_parser('collect', add_help=False, help='Collect demonstrations with two workers')
-    sub.add_parser('visualize', add_help=False, help='Plot tactile forces (requires the plot extra)')
     for name, (_, _, description) in WORKER_COMMANDS.items():
         sub.add_parser(name, add_help=False, help=description)
     try:
@@ -45,8 +37,6 @@ def main(argv=None):
         if verb == 'collect':
             from driver import main as collect
             return collect(args[1:], prog='udg collect')
-        if verb == 'visualize':
-            return subprocess.call([sys.executable, '-m', 'tools.plot_fingertip_tactile', *args[1:]])
         if verb in WORKER_COMMANDS:
             env, module, _ = WORKER_COMMANDS[verb]
             if not Path.cwd().samefile(REPO):
@@ -62,16 +52,7 @@ def main(argv=None):
         if opts.command == 'example':
             from .example import create_example
             run = create_example(opts.directory)
-            print(f'Created a synthetic format example at {run}. Use udg validate to check it.')
+            print(f'Created a synthetic format example at {run}. See {run / "episodes.csv"} for demo paths.')
             return 0
-        if opts.command == 'validate':
-            from tools.replay_episode import main as check
-            if opts.max < 0:
-                parser.error('--max must be nonnegative')
-            reports = opts.report_dir or Path('outputs/validation') / opts.directory.resolve().name
-            flags = ['--include-failed'] if opts.include_failed else []
-            print(f'Validation reports: {reports}')
-            return check([str(opts.directory), '--check-only', '--max', str(opts.max),
-                          '--report-dir', str(reports), *flags])
     except (OSError, ValueError, KeyError, ImportError) as exc:
         parser.error(str(exc))

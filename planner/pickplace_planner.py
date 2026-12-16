@@ -1,11 +1,11 @@
 """BODex + cuRobo pick-and-place 플래너 (bodex conda env 전용, Isaac 비의존).
 
 입력: executor가 준 씬 상태(물체 자세, T_world_base, 시작 관절, EE 포즈)
-출력: 씬 하나당 최대 num_plans개의 sim.control_hz 관절 궤적 NPZ
+출력: 씬별 sim.control_hz 관절 궤적 NPZ (num_plans로 개수 제한 가능)
       (arm 6 + hand 12, 스테이지 경계 포함, plan_g{K:02d}.npz)
 
-파지 선택: grasp_error 순으로 grasp_top_n개 후보를 선별한다. IK·충돌을 통과한
-후보는 EE와의 SE(3) 거리순으로 정렬해 grasp_final_top_n개까지 계획한다.
+파지 선택: BODex는 최대 wrench 잔차 순서, 보정된 그릇 파지는 접근 방향 순서를 사용한다.
+기본 설정은 모든 유효 후보를 검사한다. 손목 거리는 진단용으로만 기록한다.
 
 프레임 규약:
 - BODex 출력 = XHand 손 루트 링크('base')의 월드 자세 (quat wxyz).
@@ -32,6 +32,7 @@ from isaacexec.robot_const import (
     XHAND_RIGHT_HOME_JOINT as XHAND_HOME,
 )
 from isaacexec.timing import resolve_timing
+from planner.bowl import SQUEEZE_SCALE, bowl_candidates, close_path_ok, use_bowl_profile, wrist_path_ok
 from planner.collision_policy import (
     densify_joint_paths,
     scoped_collision_activation_distance,
@@ -56,6 +57,17 @@ LEGACY_CLOSE_HAND_LOCK = 'pregrasp'
 LEGACY_SQUEEZE_SCALES = (1.0,)
 
 
+def rank_grasps(grasp_errors, order='ascending'):
+    """Rank by worst target wrench residual, retaining BODex order for ties."""
+    if order not in ('ascending', 'descending'):
+        raise ValueError('planner.grasp_error_order must be ascending or descending')
+    scores = np.max(grasp_errors, axis=-1)
+    finite = np.flatnonzero(np.isfinite(grasp_errors).all(axis=-1))
+    values = scores[finite]
+    indices = np.argsort(-values if order == 'descending' else values, kind='stable')
+    return finite[indices], scores
+
+
 def close_hand_lock_q(pcfg, key_qposes):
     """close 스테이지 cuRobo 손 잠금 자세: planner.close_hand_lock = grasp(q0) | pregrasp(2/3-open)."""
     mode = pcfg.get('close_hand_lock', LEGACY_CLOSE_HAND_LOCK)
@@ -77,6 +89,8 @@ def mat_to_pq(m):
 
 class PickPlacePlanner:
     """무거운 초기화(BODex solver, cuRobo)는 1회. plan()을 에피소드마다 호출."""
+
+    fingertip_collision = None
 
     def __init__(self, config, repo_root='.'):
         self.config = config
@@ -114,6 +128,18 @@ class PickPlacePlanner:
         off = json.load(open(os.path.join(self.asset_path, pcfg['bodex_wrist_offset'])))
         self.X_wrist = np.array(off['matrix']).reshape(4, 4)
 
+        tip_mode = pcfg.get('fingertip_self_collision', 'sphere')
+        if tip_mode == 'convex_hull':
+            from planner.fingertip_collision import FingertipCollision
+
+            sim = config['sim']
+            self.fingertip_collision = FingertipCollision(
+                self.load_yaml(self.robot_yml)['robot_cfg']['kinematics'],
+                os.path.join(self.asset_path, sim['scene_usd']), sim['right_ee_prim'],
+                np.asarray(off['basis_change_M'], dtype=float))
+        elif tip_mode != 'sphere':
+            raise ValueError('planner.fingertip_self_collision must be convex_hull or sphere')
+
         hand_home_lock = dict(zip(XHAND_RIGHT_DEFAULT_JOINT_ORDER, XHAND_HOME.tolist()))
 
         cfg = self._robot_cfg_dict(lock_joints=hand_home_lock)
@@ -149,6 +175,8 @@ class PickPlacePlanner:
         cfg['kinematics']['asset_root_path'] = os.path.join(self.asset_path, cfg['kinematics']['asset_root_path'])
         if lock_joints is not None:
             cfg['kinematics']['lock_joints'] = dict(lock_joints)
+        if self.fingertip_collision is not None:
+            self.fingertip_collision.configure(cfg['kinematics'], audit=lock_joints is None)
         return cfg
 
     def _relock_motion_gen_hand(self, hand_q_default):
@@ -186,8 +214,8 @@ class PickPlacePlanner:
         return q[1:] if len(q) > 1 else q
 
     def _audit_stage_path(self, stage_id, stage_name, arm_q, hand_q,
-                          world_dict, WorldConfig):
-        """Audit the actual moving arm+hand path against one non-empty world."""
+                          world_dict, WorldConfig, *, hold_orientation=False):
+        """Audit the planned arm and hand geometry against one non-empty world."""
         if world_dict is None:
             raise ValueError('world_dict is required for collision audit')
         max_step = float(
@@ -199,13 +227,53 @@ class PickPlacePlanner:
         hand_rw = dense_hand[:, self.hand_default_2_rw]
         q18_np = np.concatenate([dense_arm, hand_rw], axis=-1).astype(np.float32)
         q18 = self.tensor_args.to_device(self.torch.from_numpy(q18_np)).contiguous()
-        d_world, d_self = self.robot_world.get_world_self_collision_distance_from_joints(q18)
+        state = self.robot_world.get_kinematics(q18)
+        d_world = self.robot_world.get_collision_distance(state.link_spheres_tensor.unsqueeze(1))
         prefix = f'audit_s{stage_id}_{stage_name}'
         if bool(self.torch.any(d_world > 0).item()):
             return f'{prefix}_world_collision'
-        if bool(self.torch.any(d_self > 0).item()):
+        if self._self_collision_mask(state).any():
             return f'{prefix}_self_collision'
+        if hold_orientation:
+            if not wrist_path_ok(state.ee_quaternion.cpu().numpy()):
+                return f'{prefix}_wrist_rotation'
+            if stage_name == 'close' and not close_path_ok(state.ee_position.cpu().numpy()):
+                return f'{prefix}_approach_deviation'
         return None
+
+    def _self_collision_mask(self, state):
+        spheres = state.link_spheres_tensor.unsqueeze(1)
+        costs = self.robot_world.get_self_collision_distance(spheres).flatten().cpu().numpy()
+        if not np.isfinite(costs).all():
+            raise ValueError('Invalid cuRobo self-collision result')
+        hits = costs > 0
+        if self.fingertip_collision is not None:
+            hits |= self.fingertip_collision.collides(state)
+        return hits
+
+    def audit_recording(self, episode_path):
+        """Check every recorded right-arm and hand observation in cuRobo joint order."""
+        with np.load(episode_path, allow_pickle=False) as episode:
+            arm = episode['arm_q']
+            hand = episode['hand_q']
+            if (episode['arm_joint_names'].tolist() != list(RB5_ARM_JOINT_ORDER)
+                    or episode['hand_joint_names'].tolist() != list(XHAND_RIGHT_DEFAULT_JOINT_ORDER)):
+                raise ValueError('Unexpected recorded joint order')
+        if not len(arm) or arm.shape != (len(arm), 6) or hand.shape != (len(arm), 12):
+            raise ValueError('Invalid recorded arm or hand shape')
+        # Isaac's index abduction axis is reversed relative to the right-hand URDF.
+        # Convert observations only. Commands and stored observations stay untouched.
+        hand[:, XHAND_RIGHT_DEFAULT_JOINT_ORDER.index('right_hand_index_bend_joint')] *= -1
+        joints = np.column_stack((arm, hand[:, self.hand_default_2_rw])).astype(np.float32)
+        if not np.isfinite(joints).all():
+            raise ValueError('Non-finite joint observation')
+        q = self.tensor_args.to_device(self.torch.from_numpy(joints)).contiguous()
+        mask = self._self_collision_mask(self.robot_world.get_kinematics(q))
+        if len(mask) != len(arm):
+            raise ValueError('Invalid cuRobo self-collision result')
+        hits = np.flatnonzero(mask)
+        return dict(ok=True, frames=len(arm), collision_frames=len(hits),
+                    first_frame=int(hits[0]) if len(hits) else None)
 
     def _hand_self_collides(self, arm_q, q_hand_default, world_dict, WorldConfig):
         """Batch of hand q (M,12, XHAND default) at one arm q → self-collision flags (M,)."""
@@ -215,8 +283,7 @@ class PickPlacePlanner:
         q_arm = np.broadcast_to(np.asarray(arm_q, dtype=np.float32), (len(q_hand_rw), 6))
         q18_np = np.ascontiguousarray(np.concatenate([q_arm, q_hand_rw], axis=-1))
         q18 = self.tensor_args.to_device(self.torch.from_numpy(q18_np)).contiguous()
-        _, d_self = self.robot_world.get_world_self_collision_distance_from_joints(q18)
-        return (d_self.view(-1) > 0).cpu().numpy()
+        return self._self_collision_mask(self.robot_world.get_kinematics(q18))
 
     # ---------- 메인 ----------
 
@@ -226,10 +293,10 @@ class PickPlacePlanner:
         start_arm_q (6), ee_pose_world (7 wxyz), place_xy (2), table_height,
         plan_dir (NPZ 출력 디렉터리; 없으면 plan_path의 상위 디렉터리),
         optional bodex_archive_path (BODex 원본 결과 NPZ)
-        returns {ok: True, plans: [{plan_path, grasp_rank, grasp_index, ee_pose_dist,
+        returns {ok: True, plans: [{plan_path, grasp_rank, grasp_index, grasp_error, ee_pose_dist,
                  grasp_pose_world, stage_lengths}, ...], num_candidates, num_selected,
                  attempts, failures, plan_seconds}  또는 {ok: False, reason, ...}
-        NPZ는 plan_dir/plan_g{K:02d}.npz (K = 성공 순서, 0..num_plans-1).
+        NPZ는 plan_dir/plan_g{K:02d}.npz (K = 계획 성공 순서, 0부터 시작).
         """
         torch = self.torch
         from curobo.types.math import Pose
@@ -270,36 +337,30 @@ class PickPlacePlanner:
 
         # --- 1) BODex 파지 합성 및 상위 후보 선별 ---
         archive_path = scene.get('bodex_archive_path')
-        top_n = pcfg.get('grasp_top_n')
-        if top_n is not None and (type(top_n) is not int or top_n < 1):
-            raise ValueError('planner.grasp_top_n must be a positive integer')
-        final_top_n = pcfg.get('grasp_final_top_n')
-        if final_top_n is not None and (type(final_top_n) is not int or final_top_n < 1):
-            raise ValueError('planner.grasp_final_top_n must be a positive integer')
-        error_order = pcfg.get('grasp_error_order', 'ascending')
-        if error_order not in ('ascending', 'descending'):
-            raise ValueError('planner.grasp_error_order must be ascending or descending')
-        synthesis = self.grasp_synthesizer.synthesize_grasp(
-            scene['object_dir'], obj_pose_w.tolist(), scene['object_scale'],
-            archive_path=archive_path, return_grasp_error=top_n is not None)
-        if top_n is not None:
-            data_all, grasp_errors = synthesis
+        for key in ('grasp_top_n', 'grasp_final_top_n', 'num_plans'):
+            limit = pcfg.get(key)
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise ValueError(f'planner.{key} must be a positive integer or null')
+        deep = use_bowl_profile(pcfg, scene)
+        if deep:
+            data_all, angles = bowl_candidates(obj_pose_w[:3], pcfg['num_grasp'])
+            indices = np.arange(len(data_all))
         else:
-            data_all = synthesis
+            data_all, grasp_errors = self.grasp_synthesizer.synthesize_grasp(
+                scene['object_dir'], obj_pose_w.tolist(), scene['object_scale'],
+                archive_path=archive_path, return_grasp_error=True)
+        counts = {'synthesized': len(data_all)}
+        if deep:
+            counts['bowl_deep'] = len(data_all)
         if len(data_all) == 0:
-            return {'ok': False, 'reason': 'bodex_empty'}
-        bodex_indices = np.arange(len(data_all))
-        if top_n is not None:
-            # BODex adds a penalty to its own sort score for failed seeds.
-            # Rank by the raw maximum contact error instead.
-            grasp_scores = grasp_errors.max(axis=-1)
-            finite = np.flatnonzero(np.isfinite(grasp_scores))
-            scores = grasp_scores[finite]
-            order = np.argsort(-scores if error_order == 'descending' else scores, kind='stable')
-            bodex_indices = finite[order[:top_n]]
-            if len(bodex_indices) == 0:
-                return {'ok': False, 'reason': 'grasp_error_empty'}
-            data_all = data_all[bodex_indices]
+            return {'ok': False, 'reason': 'bodex_empty', 'filter_counts': counts}
+        if not deep:
+            indices, grasp_scores = rank_grasps(grasp_errors, pcfg.get('grasp_error_order', 'ascending'))
+        indices = indices[:pcfg.get('grasp_top_n')]
+        counts['ranked'] = len(indices)
+        if len(indices) == 0:
+            return {'ok': False, 'reason': 'grasp_error_empty', 'filter_counts': counts}
+        data_all = data_all[indices]
 
         # BODex 손 프레임의 접근축을 따라 grasp 자세에서 뒤로 물려 pregrasp를 구한다.
         d_hand = -np.array(pcfg['approach_dir_hand_frame'], dtype=float)
@@ -322,41 +383,44 @@ class PickPlacePlanner:
         goal = Pose.from_batch_list(key_pose_base[:, 0].tolist(), self.tensor_args)
         res = self.ik_solver.solve_batch(goal)
         keep = res.success.squeeze(-1).cpu().numpy()
-        if keep.sum() == 0:
-            return {'ok': False, 'reason': 'pregrasp_ik_empty'}
+        counts['pregrasp_ik'] = int(keep.sum())
+        if not counts['pregrasp_ik']:
+            return {'ok': False, 'reason': 'pregrasp_ik_empty', 'filter_counts': counts}
         q_arm_pregrasp = res.solution[res.success].reshape(-1, 6)
         data_all, key_pose_base = data_all[keep], key_pose_base[keep]
-        bodex_indices = bodex_indices[keep]
+        indices = indices[keep]
 
         hand_grasp_q = data_all[:, 0, 1, 7:]  # XHAND default 순서
         q_hand_rw = hand_grasp_q[:, self.hand_default_2_rw]
         q18 = torch.cat([q_arm_pregrasp, torch.from_numpy(q_hand_rw).float().cuda()], dim=-1)
         d_world, _ = self.robot_world.get_world_self_collision_distance_from_joints(q18)
         keep = (d_world <= 0).cpu().numpy()
-        if keep.sum() == 0:
-            return {'ok': False, 'reason': 'pregrasp_collision_empty'}
+        counts['pregrasp_clear'] = int(keep.sum())
+        if not counts['pregrasp_clear']:
+            return {'ok': False, 'reason': 'pregrasp_collision_empty', 'filter_counts': counts}
         data_all, key_pose_base = data_all[keep], key_pose_base[keep]
-        bodex_indices = bodex_indices[keep]
+        indices = indices[keep]
 
         goal = Pose.from_batch_list(key_pose_base[:, 1].tolist(), self.tensor_args)
         res = self.ik_solver.solve_batch(goal)
         keep = res.success.squeeze(-1).cpu().numpy()
-        if keep.sum() == 0:
-            return {'ok': False, 'reason': 'grasp_ik_empty'}
+        counts['grasp_ik'] = int(keep.sum())
+        if not counts['grasp_ik']:
+            return {'ok': False, 'reason': 'grasp_ik_empty', 'filter_counts': counts}
         data_all, key_pose_base = data_all[keep], key_pose_base[keep]
-        bodex_indices = bodex_indices[keep]
+        indices = indices[keep]
 
         # --- 3.5) squeeze 외삽 제한: 후보마다 손 자기충돌이 없는 가장 큰 s 로 squeeze q = q1 + s(q1 − q0) ---
         # BODex 의 s=1 외삽은 얇은 벽(그릇 림)을 양쪽에서 집는 파지에서 벽 너머로 손가락끼리 겹친다.
         scales = tuple(float(s) for s in pcfg.get('squeeze_scale_candidates', LEGACY_SQUEEZE_SCALES))
-        squeeze_s = np.ones(len(data_all))
-        if scales != LEGACY_SQUEEZE_SCALES:
+        squeeze_s = np.full(len(data_all), SQUEEZE_SCALE if deep else 1.)
+        if not deep and scales != LEGACY_SQUEEZE_SCALES:
             squeeze_s, data_all[:, 0, 2, 7:] = select_squeeze_scales(
                 data_all[:, 0, 0, 7:], data_all[:, 0, 1, 7:], scales,
                 lambda q_hand: self._hand_self_collides(
                     start_arm_q, q_hand, world_table_only, WorldConfig))
 
-        # --- 4) 검사 통과 후보의 EE SE(3) 랭킹 ---
+        # --- 4) 마스크를 통과한 순서 그대로 계획. EE 거리는 진단용이다. ---
         ee_w = np.array(scene['ee_pose_world'], dtype=float)
         grasp_rhl_w = np.zeros((len(data_all), 7))
         for i in range(len(data_all)):
@@ -365,28 +429,28 @@ class PickPlacePlanner:
         rot_d = np.abs((Rot.from_quat(ee_w[3:], scalar_first=True).inv()
                         * Rot.from_quat(grasp_rhl_w[:, 3:], scalar_first=True)).magnitude())
         ee_dist = pos_d + rot_d
-        if final_top_n is not None:
-            selected = np.argsort(ee_dist, kind='stable')[:final_top_n]
-        elif top_n is None:
-            selected = self._select_diverse(np.argsort(ee_dist), grasp_rhl_w)
-        else:
-            selected = range(len(data_all))  # IK·충돌 마스크는 grasp_error 순서를 보존한다.
+        selected = range(len(data_all))[:pcfg.get('grasp_final_top_n')]
 
         # --- 5) 선별 후보를 순회하며 스테이지 계획, 성공분을 전부 저장 ---
-        num_plans = int(pcfg.get('num_plans', 1))
+        num_plans = pcfg.get('num_plans')
         budget = float(pcfg.get('plan_time_budget', 0)) or float('inf')
         plan_dir = scene.get('plan_dir') or os.path.dirname(os.path.abspath(scene['plan_path']))
         t0 = time.time()
         plans, failures, attempts = [], {}, 0
+        release_retries = release_recovered = 0
         status_counts = {}  # '<stage>:<cuRobo MotionGenStatus>' → 횟수 (실패 원인 진단용)
 
         for cand_rank, ci in enumerate(selected):
-            if len(plans) >= num_plans or time.time() - t0 > budget:
+            if (num_plans is not None and len(plans) >= num_plans) or time.time() - t0 > budget:
                 break
             attempts += 1
-            traj = self._plan_stages(int(ci), data_all, key_pose_base, start_arm_q,
-                                     obj_pose_w, scene, world_with_obj, world_table_only,
-                                     Pose, JointState, MotionGenPlanConfig, WorldConfig)
+            traj = self._plan_candidate(
+                int(ci), data_all, key_pose_base, start_arm_q, obj_pose_w, scene,
+                world_with_obj, world_table_only, Pose, JointState, MotionGenPlanConfig,
+                WorldConfig, deadline=t0 + budget)
+            if traj.get('release_retried'):
+                release_retries += 1
+                release_recovered += int(traj['ok'])
             if not traj.get('ok'):
                 reason = traj.get('reason', 'unknown')
                 failures[reason] = failures.get(reason, 0) + 1
@@ -406,58 +470,65 @@ class PickPlacePlanner:
                 'plan_path': path,
                 'grasp_rank': cand_rank,                       # 계획 대상으로 선별된 목록 내 순위
                 'grasp_index': int(ci),                        # 필터 통과 후보 배열 인덱스
+                'grasp_error': None if deep else float(grasp_scores[indices[ci]]),
                 'ee_pose_dist': float(ee_dist[ci]),           # EE 거리 (m + rad)
                 'grasp_pose_world': np.round(grasp_rhl_w[ci], 6).tolist(),
                 'squeeze_scale': float(squeeze_s[ci]),         # squeeze q = q1 + s(q1 − q0)
                 'stage_lengths': traj['stage_lengths'],
+                'release_gap': traj['release_gap'],
                 'keyframes': {name: {'wrist_pose_world': np.round(traj['key_wrist_pose_world'][k], 6).tolist(),
                                      'hand_q': np.round(traj['key_hand_q'][k], 6).tolist(),
                                      'arm_q': np.round(traj['key_arm_q'][k], 6).tolist()}
                               for k, name in enumerate(['pregrasp', 'grasp', 'squeeze'])},
             })
-            if top_n is not None:
-                plans[-1]['grasp_error'] = float(grasp_scores[bodex_indices[ci]])
-            if archive_path is not None:
-                plans[-1]['bodex_candidate_index'] = int(bodex_indices[ci])
+            if deep:
+                plans[-1]['bowl_yaw_deg'] = int(angles[indices[ci]])
+            elif archive_path is not None:
+                plans[-1]['bodex_candidate_index'] = int(indices[ci])
 
-        common = {'num_candidates': int(len(data_all)), 'num_selected': len(selected),
+        common = {'filter_counts': counts, 'num_candidates': int(len(data_all)), 'num_selected': len(selected),
                   'attempts': attempts, 'failures': failures, 'status_counts': status_counts,
+                  'release_retries': release_retries, 'release_recovered': release_recovered,
                   'plan_seconds': round(time.time() - t0, 1)}
         if not plans:
             worst = max(failures, key=failures.get) if failures else 'no_candidate'
             return dict(common, ok=False, reason=f'all_candidates_failed:{worst}')
         return dict(common, ok=True, plans=plans)
 
-    def _select_diverse(self, order, grasp_rhl_w):
-        """EE 거리순(order)으로 훑되, 이미 뽑은 파지와 위치·회전이 **둘 다** 임계 이내인
-        후보는 중복으로 보고 버린다. BODex 100개 중 상위권이 사실상 같은 파지로 채워지는
-        것을 막는 장치. 임계 0이면 필터 없이 거리순 상위 max_candidates_try개."""
-        pcfg = self.config['planner']
-        min_pos = float(pcfg.get('grasp_min_sep_pos', 0.0))
-        min_rot = float(pcfg.get('grasp_min_sep_rot_deg', 0.0)) * np.pi / 180
-        max_sel = int(pcfg['max_candidates_try'])
-        if min_pos <= 0 and min_rot <= 0:
-            return [int(i) for i in order[:max_sel]]
-        rots = Rot.from_quat(grasp_rhl_w[:, 3:], scalar_first=True)
-        sel = []
-        for idx in order:
-            i = int(idx)
-            dup = any(np.linalg.norm(grasp_rhl_w[i, :3] - grasp_rhl_w[j, :3]) < min_pos
-                      and abs((rots[j].inv() * rots[i]).magnitude()) < min_rot for j in sel)
-            if not dup:
-                sel.append(i)
-                if len(sel) >= max_sel:
-                    break
-        return sel
+    def _plan_candidate(self, *args, deadline):
+        """Keep candidate order and count a second tray plan as the same grasp."""
+        from isaacexec.ostbit import RELEASE_GAP
+
+        tray = self.config.get('sim', {}).get('tray')
+        gap = RELEASE_GAP if tray else None
+        retry = self.config['planner'].get('release_retry_gap')
+        result = self._plan_stages(*args, release_gap=gap)
+        if (tray and retry is not None and result.get('reason') == 'audit_s6_release_world_collision'
+                and time.time() < deadline):
+            gap = float(retry)
+            if not np.isfinite(gap) or gap <= RELEASE_GAP:
+                raise ValueError('planner.release_retry_gap must exceed the default tray gap')
+            result = self._plan_stages(*args, release_gap=gap)
+            result['release_retried'] = True
+        result['release_gap'] = gap
+        return result
 
     def _plan_stages(self, ci, data_all, key_pose_base, start_arm_q, obj_pose_w, scene,
-                     world_with_obj, world_table_only, Pose, JointState, MotionGenPlanConfig, WorldConfig):
+                     world_with_obj, world_table_only, Pose, JointState, MotionGenPlanConfig, WorldConfig,
+                     *, release_gap=None):
         pcfg = self.config['planner']
         T_wb = np.array(scene['T_world_base']).reshape(4, 4)
         T_bw = np.linalg.inv(T_wb)
 
         key_qposes = data_all[ci, 0, :, 7:].copy()  # (3,12) XHAND default
-        more_open = np.where(np.abs(XHAND_HOME) < np.abs(key_qposes[1]), XHAND_HOME, key_qposes[1])
+        deep = use_bowl_profile(pcfg, scene)
+        home = XHAND_HOME.copy()
+        index_bend = XHAND_RIGHT_DEFAULT_JOINT_ORDER.index('right_hand_index_bend_joint')
+        if deep:
+            # Plan and audit in URDF axes. Convert back at the command boundary.
+            home[index_bend] *= -1
+        contact_hand = key_qposes[1].copy()  # BODex q1, before remapping the close target to q0
+        more_open = np.where(np.abs(home) < np.abs(key_qposes[1]), home, key_qposes[1])
         key_qposes[1] = key_qposes[0]                      # grasp := BODex frame-0 qpos
         key_qposes[0] = key_qposes[1] - (key_qposes[1] - more_open) * 2 / 3  # pregrasp := 2/3-open
         pregrasp_pose, grasp_pose = key_pose_base[ci, 0], key_pose_base[ci, 1]
@@ -472,36 +543,58 @@ class PickPlacePlanner:
         dxy = np.array([scene['place_xy'][0] - obj_pose_w[0], scene['place_xy'][1] - obj_pose_w[1], 0.0])
         transport_pose = base_translate(lift_pose, dxy)
         hover = pcfg['place_hover']
-        if self.config.get('sim', {}).get('tray'):
-            from isaacexec.ostbit import FLOOR_HEIGHT, RELEASE_GAP
+        if release_gap is not None:
+            from isaacexec.ostbit import FLOOR_HEIGHT
 
-            hover = FLOOR_HEIGHT + RELEASE_GAP
+            hover = FLOOR_HEIGHT + release_gap
         lower_pose = base_translate(transport_pose, [0, 0, hover - pcfg['lift_height']])
         retreat_pose = base_translate(lower_pose, [0, 0, pcfg['retreat_height']])
 
-        plan_cfg = MotionGenPlanConfig(max_attempts=120, timeout=30.0, enable_graph_attempt=10, ik_fail_return=5)
+        # A failed azimuth has many nearby alternatives on the circular rim.
+        plan_cfg = MotionGenPlanConfig(max_attempts=15 if deep else 120, timeout=5.0 if deep else 30.0,
+                                        enable_graph_attempt=10, ik_fail_return=5)
 
         near_table = float(pcfg.get('near_table_collision_activation_distance', 0.001))
         pregrasp_hand, grasp_hand, squeeze_hand = key_qposes
-        # name, arm goal, final hand posture, collision activation distance, arm hold (seconds)
+        policy = pcfg.get('squeeze_collision_pose', 'command')
+        if policy not in ('contact', 'command'):
+            raise ValueError('planner.squeeze_collision_pose must be contact or command')
+        held_hand = contact_hand if policy == 'contact' else squeeze_hand
+        # The calibrated open hand already clears both walls. Add a little
+        # clearance without sweeping the extended thumb into the tray edge.
+        release_hand = grasp_hand + .2 * (pregrasp_hand - grasp_hand) if deep else pregrasp_hand
+        # name, arm goal, hand command, collision geometry, activation distance, hold seconds
         stages = (
-            ('approach', pregrasp_pose, pregrasp_hand, None, None),
-            ('close', grasp_pose, grasp_hand, near_table, None),
-            ('squeeze', None, squeeze_hand, None, 0.60),
-            ('lift', lift_pose, squeeze_hand, near_table, None),
-            ('transport', transport_pose, squeeze_hand, None, None),
-            ('lower', lower_pose, squeeze_hand, near_table, None),
-            ('release', None, pregrasp_hand, None, 0.75),
-            ('retreat', retreat_pose, pregrasp_hand, near_table, None),
+            ('approach', pregrasp_pose, pregrasp_hand, pregrasp_hand, None, None),
+            ('close', grasp_pose, grasp_hand, grasp_hand, near_table, None),
+            ('squeeze', None, squeeze_hand, held_hand, None, 0.60),
+            ('lift', lift_pose, squeeze_hand, held_hand, near_table, None),
+            ('transport', transport_pose, squeeze_hand, held_hand, None, None),
+            ('lower', lower_pose, squeeze_hand, held_hand, near_table, None),
+            ('release', None, release_hand, release_hand, None, 0.75),
+            ('retreat', retreat_pose, release_hand, release_hand, near_table, None),
         )
 
         arm_q, hand_q, stage_ids, stage_lengths = [], [], [], {}
-        start_arm, start_hand = start_arm_q, XHAND_HOME
-        for sid, (name, goal, end_hand, activation, hold_seconds) in enumerate(stages):
+        start_arm, start_hand = start_arm_q, home
+        start_geometry = home
+        for sid, (name, goal, end_hand, geometry, activation, hold_seconds) in enumerate(stages):
             world = world_with_obj if name == 'approach' else world_table_only
+            carrying = deep and name in ('lift', 'transport', 'lower')
             if hold_seconds is None:
+                if deep:
+                    plan_cfg.pose_cost_metric = None
+                if carrying:
+                    from curobo.rollout.cost.pose_cost import PoseCostMetric
+
+                    # Base-frame Z is vertical. Hold height on the horizontal leg
+                    # and keep XY fixed while lifting and lowering.
+                    xyz = [0., 0., 1.] if name == 'transport' else [1., 1., 0.]
+                    plan_cfg.pose_cost_metric = PoseCostMetric(
+                        hold_partial_pose=True, project_to_goal_frame=False,
+                        hold_vec_weight=self.tensor_args.to_device([1., 1., 1., *xyz]))
                 # The close arm plan can lock the pregrasp hand, but its executed hand still closes.
-                hand_lock = close_hand_lock_q(pcfg, key_qposes) if name == 'close' else end_hand
+                hand_lock = close_hand_lock_q(pcfg, key_qposes) if name == 'close' else geometry
                 arm = self._plan_arm_stage(
                     start_arm, goal, hand_lock, world, Pose, JointState, plan_cfg, WorldConfig,
                     collision_activation_distance=activation)
@@ -513,23 +606,29 @@ class PickPlacePlanner:
 
             # Audit from the preceding endpoint. The NPZ starts at the first new sample.
             audit_arm = np.vstack([np.asarray(start_arm, dtype=float), arm])
-            audit_hand = np.linspace(start_hand, end_hand, len(arm) + 1)
-            reason = self._audit_stage_path(sid, name, audit_arm, audit_hand, world, WorldConfig)
+            audit_hand = np.linspace(start_geometry, geometry, len(arm) + 1)
+            reason = self._audit_stage_path(sid, name, audit_arm, audit_hand, world, WorldConfig,
+                                            hold_orientation=carrying or (deep and name == 'close'))
             if reason:
-                return {'ok': False, 'reason': reason, 'status': 'collision'}
+                status = 'collision' if reason.endswith('_collision') else 'path_deviation'
+                return {'ok': False, 'reason': reason, 'status': status}
 
             arm_q.append(arm)
-            hand_q.append(audit_hand[1:])
+            hand_q.append(np.linspace(start_hand, end_hand, len(arm) + 1)[1:])
             stage_ids.append(np.full(len(arm), sid, dtype=np.int64))
             stage_lengths[sid] = len(arm)
-            start_arm, start_hand = arm[-1], end_hand
+            start_arm, start_hand, start_geometry = arm[-1], end_hand, geometry
 
         # 키프레임(pregrasp/grasp/squeeze): 손목(right_hand_link) world pose, 손 q(XHAND default), 팔 q
         key_wrist_world = np.stack([mat_to_pq(T_wb @ pq_to_mat(key_pose_base[ci, k])) for k in range(3)])
         key_arm_q = np.stack([arm[-1] for arm in arm_q[:3]])
+        commands = np.concatenate(hand_q).astype(np.float32)
+        if deep:
+            commands[:, index_bend] *= -1
+            key_qposes[:, index_bend] *= -1
         return {'ok': True,
                 'arm_q': np.concatenate(arm_q).astype(np.float32),
-                'hand_q': np.concatenate(hand_q).astype(np.float32),
+                'hand_q': commands,
                 'stage_ids': np.concatenate(stage_ids),
                 'stage_lengths': stage_lengths,
                 'key_wrist_pose_world': key_wrist_world.astype(np.float64),

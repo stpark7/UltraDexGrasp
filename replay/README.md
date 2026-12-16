@@ -1,7 +1,7 @@
 # YCB bowl / mug 독립 재생 패키지
 
 이 내보내기 도구는 **20 Hz `obs_before_action` 기록**을 지원한다. 물리 주파수는 240 Hz이고 명령 한 개당 12번의 물리 스텝을 실행한다.
-현재 기본 설정으로 수집한 **30 Hz** 데모는 소스 저장소에서 `python -m tools.replay_episode datasets/raw/<run> --check-only`로 검증하고, Isaac Sim 환경에서 `--check-only`를 빼고 재생한다.
+현재 기본 설정으로 수집한 **30 Hz** 데모는 이 도구의 내보내기 대상에서 제외된다. 해당 기록의 배열과 단계 구간은 소스 저장소의 `README.md` 중 ‘저장 구조’ 절을 참고한다.
 
 `config.yaml` 하나에서 로봇·물리·물체·초기 씬·센서·저장 관측을 설정하고, 저장된 오른팔 관절 위치 명령을 Isaac Sim 6.0.1에서 다시 실행한다. 원본 UltraDexGrasp 저장소와 BODex/cuRobo 플래너는 실행에 필요하지 않다. Isaac Sim 실행 환경은 별도로 필요하다.
 

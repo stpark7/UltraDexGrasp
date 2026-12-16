@@ -25,7 +25,7 @@ from .sampling import (choose_scale_and_pose, language_label, pick_grid_shape,
 from .worker import Worker, terminate_run
 
 
-def execute_grasp(execw, plan, k, scene, scratch, tol_pos, tol_rot):
+def execute_grasp(execw, plan, k, scene, scratch, tol_pos, tol_rot, *, audit_worker=None):
     """Stage one recording and its metadata only if the executor confirms success."""
     # Reset even the first grasp so replay starts with the same settled contact state.
     pose = scene['object_pose_world']
@@ -43,6 +43,18 @@ def execute_grasp(execw, plan, k, scene, scratch, tol_pos, tol_rot):
                             'place_xy': scene['place_xy']}, timeout=600)
     ok = bool(execution.get('ok') and execution.get('success'))
     result = 'success' if ok else 'exec_failed'
+    if execution.get('lifted') and execution.get('carry', {}).get('stable') is False:
+        result = 'unstable_carry'
+        print(f'  g{k}: carry={execution["carry"]}')
+    if ok and audit_worker is not None:
+        audit = audit_worker.call({'op': 'audit_recording', 'episode_path': os.path.join(staged, 'episode.npz')})
+        if not audit.get('ok') or audit.get('frames') != execution['num_frames']:
+            raise RuntimeError(f'Observed self-collision check failed: {audit}')
+        if audit['collision_frames']:
+            print(f'  g{k}: result=observed_self_collision first_frame={audit["first_frame"]} '
+                  f'collision_frames={audit["collision_frames"]}')
+            return 'observed_self_collision'
+        execution['self_collision_audit'] = audit
     if ok:
         meta = dataset_meta({**scene, 'grasp': k, 'plan': plan, 'execute': execution})
         write_json_atomic(os.path.join(staged, 'meta.json'), meta)
@@ -79,6 +91,7 @@ def collect_run(config, codes, obj_dirs, scene_count, grid_shape, work_dir, data
     tol_pos = config['pickplace'].get('reset_drift_tol_pos', 0.005)
     tol_rot = config['pickplace'].get('reset_drift_tol_rot_deg', 5.0) * math.pi / 180
     plan_timeout = config['run'].get('plan_timeout', 1500)
+    audit_worker = planw if config['planner'].get('squeeze_collision_pose') == 'contact' else None
     summary = {'objects': {}, 'config_place_xy': tray['center_xy'] if tray else config['pickplace']['place_xy'],
                'object_set': object_set, 'seed': seed}
 
@@ -90,7 +103,7 @@ def collect_run(config, codes, obj_dirs, scene_count, grid_shape, work_dir, data
         collision = collision_by_code.get(code, collision_default)
         asset_rel = os.path.join('assets', code)
         language = language_label(code, config)
-        episode_results, grasp_results = [], []
+        episode_results, grasp_results, planning = [], [], []
         successes = 0
         for ep in range(scene_count):
             ep_dir = os.path.join(obj_out, f'ep{ep:02d}')
@@ -142,6 +155,9 @@ def collect_run(config, codes, obj_dirs, scene_count, grid_shape, work_dir, data
             with TemporaryDirectory(dir=Path(data_dir).parent, prefix='.scene-') as scratch:
                 scene['plan_dir'] = scratch
                 p = planw.call({'op': 'plan', 'scene': scene}, timeout=plan_timeout)
+                planning.append({'episode': ep, 'planned': len(p.get('plans', [])),
+                                 **{key: value for key, value in p.items() if key != 'plans'}})
+                print(f'  filters={p.get("filter_counts")} planning_failures={p.get("status_counts")}')
                 if not p.get('ok'):
                     print(f'  plan failed: {p.get("reason")}')
                     episode_results.append(f"plan_failed:{p.get('reason')}")
@@ -160,7 +176,8 @@ def collect_run(config, codes, obj_dirs, scene_count, grid_shape, work_dir, data
                     grasp_scene['pick_cell'] = [cell % grid_shape[0], cell // grid_shape[0]]
                 scene_success = False
                 for k, plan in enumerate(plans):
-                    result = execute_grasp(execw, plan, k, grasp_scene, scratch, tol_pos, tol_rot)
+                    result = execute_grasp(execw, plan, k, grasp_scene, scratch, tol_pos, tol_rot,
+                                           audit_worker=audit_worker)
                     grasp_results.append(result)
                     if result != 'success':
                         continue
@@ -182,6 +199,7 @@ def collect_run(config, codes, obj_dirs, scene_count, grid_shape, work_dir, data
             'demos_attempted': len(grasp_results),
             'episode_results': episode_results,
             'grasp_results': grasp_results,
+            'planning': planning,
         }
         write_json_atomic(os.path.join(work_dir, 'summary.json'), summary)
         write_episode_index(data_dir)
@@ -271,7 +289,7 @@ class Collector:
         missing = missing_inputs(config, codes)
         if missing:
             detail = '\n'.join(str(p) for p in missing)
-            raise FileNotFoundError(f'Missing collection inputs. See docs/public/assets.md.\n{detail}')
+            raise FileNotFoundError(f'Missing collection inputs. See README.md for asset setup.\n{detail}')
         obj_dirs = {code: resolve_object_dir(config, code) for code in codes}
         work.mkdir(parents=True)
         if data != work:

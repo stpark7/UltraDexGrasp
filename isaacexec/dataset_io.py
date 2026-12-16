@@ -32,8 +32,17 @@ def dataset_meta(gmeta):
     }
     if 'pick_cell' in gmeta:
         result['pick_cell'] = gmeta['pick_cell']
+    if 'bowl_yaw_deg' in (gmeta.get('plan') or {}):
+        result['bowl_yaw_deg'] = gmeta['plan']['bowl_yaw_deg']
+    release_gap = (gmeta.get('plan') or {}).get('release_gap')
+    if release_gap is not None:
+        result['release_gap'] = release_gap
     if 'tray_placement' in ex:
         result['execute']['tray_placement'] = ex['tray_placement']
+    if 'carry' in ex:
+        result['execute']['carry'] = ex['carry']
+    if 'self_collision_audit' in ex:
+        result['execute']['self_collision_audit'] = ex['self_collision_audit']
     return result
 
 

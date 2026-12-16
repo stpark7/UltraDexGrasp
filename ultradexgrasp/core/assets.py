@@ -20,7 +20,7 @@ def resolve_object_dir(config, code, *, repo_root=REPO):
         if os.path.exists(os.path.join(d, 'mesh', 'simplified.obj')):
             return d
     raise FileNotFoundError(f'object {code!r} not found under {roots} '
-                            f'(need <root>/{code}/mesh/simplified.obj, see TEAM_HANDOFF.md)')
+                            f'(need <root>/{code}/mesh/simplified.obj, see README.md)')
 
 
 def resolve_warmup_object_dir(config, *, repo_root=REPO):

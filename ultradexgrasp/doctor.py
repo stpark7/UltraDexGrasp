@@ -33,8 +33,12 @@ def checks(cpu, config_path, objects):
         yield tool, bool(path), path or 'missing'
     yield 'NVIDIA driver', *_probe(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'])
     if shutil.which('conda'):
+        planner_modules = ['bodex', 'curobo', 'torch', 'torch_scatter', 'coal_openmp_wrapper',
+                           'numpy', 'scipy', 'yaml', 'trimesh']
+        if config['planner'].get('fingertip_self_collision') == 'convex_hull':
+            planner_modules.extend(['coal', 'pxr.Usd', 'pxr.UsdGeom'])
         for env, version, modules in [('isaac601', (3, 12), ['isaacsim', 'yaml', 'numpy', 'scipy', 'trimesh']),
-                                      ('bodex', (3, 10), ['bodex', 'curobo', 'torch', 'torch_scatter', 'coal_openmp_wrapper', 'numpy', 'scipy', 'yaml', 'trimesh'])]:
+                                      ('bodex', (3, 10), planner_modules)]:
             code = ('import sys, importlib.util as u; '
                     f'missing=[m for m in {modules!r} if u.find_spec(m) is None]; '
                     'print(sys.version.split()[0], "missing:", missing); '
@@ -55,5 +59,5 @@ def diagnose(cpu, config_path, objects):
         print(f'[{"PASS" if ok else "FAIL"}] {label}  {detail}', flush=True)
         success &= ok
     if not success:
-        print('See README.md and docs/public/installation.md for setup instructions.')
+        print('See README.md for setup instructions.')
     return 0 if success else 1
